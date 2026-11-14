@@ -1,10 +1,10 @@
 # Checkpointing And Recovery
 
-A checkpoint gives your application a durable safe point inside the log of a partition.
+A checkpoint gives your application a durable safe point inside the log of a partition. "Durable" here needs a durable WAL adapter with `syncWrites` on, the default for `SqliteWAL` and `RocksDbWAL`. `InMemoryWAL` does no fsync, so its checkpoints do not survive a restart.
 
 In Kommander, Raft replicates a checkpoint in the same way as a normal write. After the commit, the WAL can compact the entries that are older than that checkpoint. The WAL is the write-ahead log.
 
-Checkpoints give you two gains. A restart replays less history, because the restore starts at the last committed checkpoint. The WAL also stops growing without limit, because compaction can remove the entries before the checkpoint. Kommander never writes a checkpoint by itself, so your application must decide when to write one.
+Checkpoints give you two gains. A restart replays less history, because the restore starts at the last committed checkpoint. The WAL also stops growing without limit, because compaction can remove the entries before the checkpoint. Kommander does not write checkpoints on a schedule or for routine compaction, so your application must decide when to write one. Kommander writes one itself only to serve a reseed request and after a split's state transfer.
 
 This guide tells you when to write a checkpoint, what a checkpoint does during a restore, and how a checkpoint relates to compaction.
 
@@ -12,14 +12,20 @@ This guide tells you when to write a checkpoint, what a checkpoint does during a
 
 A checkpoint is a marker. It says this:
 
-"The system applied everything before this point. The partition can recover from this point."
+"Consensus made everything before this point durable. The partition can replay from this point."
 
-This does **not** mean that Kommander serializes your domain state for you. Your application still owns its state machine and its restore logic.
+This does **not** mean that Kommander serializes your domain state for you, or that your application saved its state. Your application still owns its state machine and its restore logic.
+
+:::warning Persist your state before you rely on a checkpoint
+A restart replays only from the last checkpoint forward. Entries below it are not delivered again. If a node holds their effect only in memory, or in a store that it has not flushed yet, the node silently loses them after a crash.
+
+A checkpoint commits on every replica, so a flush on the leader alone is not enough. Either persist each entry durably inside your callback, or configure [`ApplicationDurabilityProvider`](../operations/wal-commit-durability.md#application-durability-floor), which keeps replay and compaction below the point your store reached.
+:::
 
 Kommander gives these parts:
 
 - replicated checkpoint entries
-- a restore that starts at the last committed checkpoint boundary in the WAL
+- a restore that starts at the last committed checkpoint boundary in the WAL, unless an `ApplicationDurabilityProvider` moves that start
 - eligibility for automatic compaction of the older log history.
 
 ## When To Write A Checkpoint
@@ -44,7 +50,7 @@ Without a checkpoint, compaction can reclaim little or nothing.
 The usual sequence is:
 
 1. Replicate the normal application entries.
-2. Apply them through your state machine.
+2. Apply them through your state machine, and make that state durable.
 3. Replicate a checkpoint at intervals.
 4. Let automatic compaction remove the older WAL history with time.
 
@@ -61,6 +67,9 @@ RaftReplicationResult write = await raft.ReplicateLogs(
 if (write.Status != RaftOperationStatus.Success)
     return;
 
+// Your own code: every entry below the checkpoint must already be durable in your store.
+await orderStore.FlushAsync(cancellationToken);
+
 RaftReplicationResult checkpoint = await raft.ReplicateCheckpoint(
     partitionId: 2,
     cancellationToken: cancellationToken
@@ -71,7 +80,7 @@ RaftReplicationResult checkpoint = await raft.ReplicateCheckpoint(
 
 ## What Occurs During A Restore
 
-At a restore, Kommander replays the WAL forward from the last committed checkpoint boundary.
+At a restore, Kommander replays the WAL forward from the last committed checkpoint boundary. With an [`ApplicationDurabilityProvider`](../operations/wal-commit-durability.md#application-durability-floor), the start depends on the floor that it reports. A floor below the checkpoint moves the start down, and on a user partition a floor above the checkpoint moves it up.
 
 ```mermaid
 flowchart LR
@@ -83,7 +92,7 @@ flowchart LR
   restore(["Restore"]) -- "replays forward from here" --> cp
 ```
 
-For the application, the result is simple:
+For your application:
 
 - A newer checkpoint reduces the history that the node can replay.
 - The older history can disappear after compaction.
@@ -103,8 +112,8 @@ The primary settings are:
 
 At each compaction, Kommander does these steps:
 
-1. It finds the last committed checkpoint of the partition.
-2. It removes the entries that are older than that checkpoint, in batches.
+1. It finds the last committed checkpoint of the partition, then takes the lowest floor that applies. [Retain floors, retention holds, the application durability floor, and a lagging replica](../internals/compaction.md#retain-floor) can each hold it below the checkpoint.
+2. It removes the entries that are older than that floor, in batches.
 3. It stops when no eligible work remains, or when it reaches the limit of the pass.
 
 ```mermaid
@@ -112,13 +121,13 @@ flowchart TD
   trigger(["Pass after CompactEveryOperations operations"]) --> find["Find the last committed checkpoint"]
   find --> found{"Checkpoint found?"}
   found -- no --> done(["Pass ends"])
-  found -- yes --> batch["Remove up to CompactNumberEntries entries older than the checkpoint"]
+  found -- yes --> batch["Remove up to CompactNumberEntries entries older than the lowest floor"]
   batch --> more{"Eligible entries left and under MaxEntriesPerCompaction?"}
   more -- yes --> batch
   more -- no --> done
 ```
 
-Therefore, the checkpoints control **how much** old WAL data the system can remove. The compaction settings control **how fast** the system removes it.
+Therefore, the checkpoints set the upper limit of the old WAL data that the system can remove, and the other floors can lower it. The compaction settings control **how fast** the system removes it.
 
 Compaction has a cost for a node that is far behind. After compaction, that node cannot catch up from the log of the leader. It needs a snapshot of your application state. Register a transfer hook on every node for this case. See [Snapshot Installation](../operations/snapshot-installation.md#implement-the-partition-state-transfer).
 

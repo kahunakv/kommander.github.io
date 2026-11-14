@@ -54,15 +54,7 @@ That mode is convenient for local development and in-memory tests. It is not cor
 
 ### SharedSecret
 
-`SharedSecret` signs the node-to-node requests with a cluster secret. It then validates these items:
-
-- the signature
-- the sender node id
-- the timestamp
-- the nonce
-- the permitted clock skew
-- the protection against a replay
-- the presence of TLS, if you configure that requirement.
+`SharedSecret` signs the node-to-node requests with a cluster secret, and the receiver validates each one. See [What Shared-Secret Authentication Checks](#what-shared-secret-authentication-checks).
 
 This mode authenticates the membership in the cluster. It does not authenticate a specific node identity. Each node with the shared secret can sign as a cluster member. Therefore, rotate the secret as a credential of the full cluster.
 
@@ -111,6 +103,27 @@ With the server executable, `--client-certificate` points to the PKCS#12 certifi
 
 Kommander loads the client certificate one time. It then caches it for the life of the process. To rotate a certificate, add the new thumbprint to the trust list of every node first. Then restart each node with the new certificate.
 
+An embedded host must also make Kestrel ask for a client certificate during the TLS handshake. Otherwise, every peer call fails with `CertificateRequired`. The server executable does this for you. `AllowCertificate` does not work here, because it needs TLS renegotiation and HTTP/2 forbids that:
+
+```csharp
+builder.WebHost.ConfigureKestrel(kestrel =>
+{
+    kestrel.ListenAnyIP(2070, listen =>
+    {
+        listen.Protocols = HttpProtocols.Http1AndHttp2;
+        listen.UseHttps(certificatePath, certificatePassword, https =>
+        {
+            https.ClientCertificateMode = ClientCertificateMode.RequireCertificate;
+
+            // Kommander checks TrustedClientCertificateThumbprints after the handshake.
+            https.ClientCertificateValidation = (_, _, _) => true;
+        });
+    });
+});
+```
+
+Every caller on that port must then present a certificate, so keep public API traffic on another port.
+
 ## Legacy Bearer Token Compatibility
 
 `HttpAuthBearerToken` is still on `RaftConfiguration`. It is a legacy compatibility setting.
@@ -131,25 +144,10 @@ For an authenticated network request, Kommander signs and validates fields that 
 - the request path or the RPC name
 - the sender node
 - the timestamp
-- the nonce
-- the bytes of the request body, for REST.
+- the nonce, a value that the sender uses for one request only
+- the request body.
 
-The validation can fail with a status such as:
-
-- `TlsRequired`
-- `MissingFields`
-- `MalformedFields`
-- `InvalidSignature`
-- `TimestampSkewExceeded`
-- `ReplayDetected`
-
-This gives the runtime basic protection against:
-
-- an unsigned request
-- a forged signature
-- authentication data in a bad form
-- a request with a clock skew
-- a request that an attacker replays.
+These checks stop an unsigned or forged request, and a replay, where an attacker captures a valid request and sends it again.
 
 `RaftTransportAuthenticator` runs the checks in this order and stops at the first failure:
 
@@ -168,7 +166,6 @@ flowchart TD
     sig -->|Yes| nonce{"Nonce not seen before?"}
     nonce -->|No| e6["ReplayDetected"]
     nonce -->|Yes| ok(["Success"]):::leader
-    classDef leader fill:#008f63,color:#ffffff,stroke:#04241b
 ```
 
 For REST, `MaxPreAuthRequestBodyBytes` bounds how much request body data Kommander will read and digest before the shared-secret signature is proven. The default is `32 MiB`. Larger unauthenticated request bodies are refused before they reach the Raft handler. This matters most when the host's own request-size limit has been raised, or when REST snapshot chunks are large enough that their base64-encoded body approaches the limit.
@@ -177,7 +174,7 @@ REST shared-secret signatures are computed over the exact UTF-8 request bytes th
 
 ## TLS Requirements
 
-`RequireTls` controls one rule: authenticated traffic must arrive over TLS.
+`RequireTls` controls one rule: authenticated traffic must arrive over TLS. The default is `true`.
 
 With `RequireTls = true`, Kommander rejects an authenticated request that does not use a secure transport.
 
@@ -187,13 +184,13 @@ Keep this setting enabled for a production cluster.
 
 `AllowInsecureCertificateValidation` makes local development and some lab environments easier.
 
-With this setting enabled on the client side, the creation of a gRPC channel can bypass the normal certificate validation.
+With this setting enabled on the client side, a gRPC channel or a REST handler bypasses the normal certificate validation.
 
 That behavior is useful for a self-signed development certificate. Do not enable it in production.
 
 ## Certificate Thumbprint Pinning
 
-`TrustedServerCertificateThumbprints` lets a network client trust a specific allow-list of server certificate thumbprints only.
+A thumbprint is a hash that identifies one certificate. `TrustedServerCertificateThumbprints` lets a network client trust a specific allow-list of server certificate thumbprints only.
 
 Kommander applies that list when it creates a shared gRPC channel. It also applies the list when a REST client builds its peer handlers.
 
@@ -289,15 +286,21 @@ Do not use `HttpAuthBearerToken` for a new production deployment.
 
 ## Fail-Closed Startup Checks
 
-Kommander fails the startup for a dangerous combination:
+These checks make a configuration mistake fail at the start of the node. The mistake does not appear later as an unexplained failure of a peer connection.
 
-- the `SharedSecret` mode without a shared secret
+Every host, embedded or not, fails the startup for these combinations:
+
 - `MutualTls` without a client certificate
 - `MutualTls` together with `AllowInsecureCertificateValidation`
-- `MutualTls` on a cleartext listener
-- mutual TLS in the server executable without a trusted client certificate thumbprint
 
-These checks make a configuration mistake fail at the start of the node. The mistake does not appear later as an unexplained failure of a peer connection.
+The server executable also fails the startup for these combinations:
+
+- `SharedSecret` without `--node-shared-secret`
+- `MutualTls` without a `--trusted-client-cert-thumbprint`
+- `MutualTls` together with `--allow-plaintext-listener`
+- `Disabled` on a bind address that is not loopback, unless you pass `--allow-unauthenticated-cluster`
+
+An embedded host does not get these four checks at startup, so review your own configuration. `SharedSecret` without a secret throws on the first authenticated request. A cleartext request in `MutualTls` mode fails that request with `TlsRequired` when `RequireTls` is on, or with `CertificateRequired` when it is off.
 
 ## Server CLI Flags
 
@@ -311,6 +314,8 @@ These checks make a configuration mistake fail at the start of the node. The mis
 | `--client-certificate` | The PKCS#12 client certificate for the peers in `MutualTls` mode. It defaults to `--https-certificate`. |
 | `--client-certificate-password` | The password of the client certificate archive. |
 | `--allow-insecure-certificate-validation` | A bypass of the outbound certificate validation, for development only. Kommander rejects it with `MutualTls`. |
+| `--allow-unauthenticated-cluster` | Permits `--node-auth-mode Disabled` on a bind address that is not loopback, for development only. Every Raft endpoint then accepts unauthenticated requests from the network. |
+| `--allow-plaintext-listener` | Binds the cleartext HTTP listener even when an HTTPS certificate is configured. Kommander rejects it with `MutualTls`. |
 
 ## Related Pages
 

@@ -9,6 +9,21 @@ The APIs fall into two groups:
 
 To spread leaders across the nodes of a production cluster, do not call `TransferLeadershipAsync` from your own code. Enable the [leader balancer](leader-balancing.md) instead. It moves leadership in small steps.
 
+## Leader Belief Versus Confirmed Leadership
+
+`WaitForLeader`, `WaitForLeaderStableAsync`, `AmILeader`, and `AmILeaderQuick` report what this node believes. A leader cut off from a quorum keeps believing it leads until it receives a message with a higher term. Use these calls to route requests, not to decide whether local data is current.
+
+Before you serve an authoritative read from local state, call `ConfirmLeadershipAsync`:
+
+```csharp
+if (!await raft.ConfirmLeadershipAsync(partitionId, cancellationToken))
+    throw new InvalidOperationException("Leadership could not be confirmed; retry or redirect.");
+
+OrderView order = localProjection.Get(orderId);
+```
+
+It confirms leadership with a same-term quorum acknowledgement round and waits until the local state has applied the commit index it observed. A read is linearizable only after a `true` result. A `false` result means retry or redirect.
+
 ## Stable Leader Waiting
 
 `WaitForLeaderStableAsync` waits until the same non-empty leader endpoint has remained stable for a minimum duration.
@@ -24,13 +39,15 @@ string stableLeader = await raft.WaitForLeaderStableAsync(
 );
 ```
 
-This is useful when you do not want to react to a leader that is still flapping during startup or failover.
+This is useful when you do not want to react to a leader that is still flapping during startup or failover. If the leader is not stable within `timeout`, the call throws `TimeoutException`.
 
 The overload without `timeout` treats `minStableFor` as a stability window, not as a deadline. It waits until the window is satisfied or the cancellation token is cancelled. If leadership churns and the token is unbounded, that wait can be unbounded too.
 
+Both overloads throw `RaftNodeNotReadyException` before the node has finished initializing.
+
 ## Restore-Aware Leader Waiting
 
-`WaitForLeader` waits for partition restore to complete before it starts its fixed leader-election polling budget.
+`WaitForLeader` waits for partition restore to complete before it starts its fixed 10 s leader-election polling budget. If no leader is decided in that budget, it throws a `RaftException`. Before the node has finished initializing, it throws `RaftNodeNotReadyException`, which you can retry.
 
 That distinction matters for large durable WALs. A slow replay should not look like a failed election. Bound the whole call with your cancellation token:
 
@@ -73,7 +90,9 @@ Important outcomes:
 - `Success` means the target was observed as the new leader
 - `Pending` means the handoff was sent, but the successor was not confirmed within the settle window
 - `TargetNotCaughtUp` means the target did not reach the leader's last index before the bounded wait expired, so the original leader resumed serving
-- `NodeIsNotLeader` means the local node was not the partition leader before it could accept the transfer request.
+- `NodeIsNotLeader` means the local node was not the partition leader before it could accept the transfer request
+- `LeaderAlreadyElected` means the target is the local node
+- `Errored` means the target is empty or not a peer, or a transfer to a different target is already pending.
 
 While the handoff is pending, proposals are answered `NodeIsNotLeader` only after the leader change is published. If the target fails to catch up, the parked proposals are re-admitted in order.
 

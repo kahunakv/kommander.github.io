@@ -8,7 +8,7 @@ Kommander is for .NET applications that need several processes to agree on impor
 
 It provides a production-oriented Raft runtime as an embeddable library. Your service keeps its API, data model, authorization, and business logic while Kommander handles leader election, ordered replication, quorum commits, durable recovery, and cluster coordination.
 
-## The Problem It Solves
+## Consistent Decisions Across Nodes
 
 Running the same service on several machines does not automatically make its decisions consistent. Two nodes can accept conflicting updates, a process can fail after writing only part of a change, or a network partition can leave both sides believing they should proceed.
 
@@ -16,17 +16,15 @@ Kommander gives those nodes one agreed order of changes. For each partition:
 
 1. one node acts as leader
 2. the leader proposes an application command
-3. a quorum stores the command durably
+3. a quorum of replicas stores the command, durably with a durable WAL adapter and `syncWrites` on (the default)
 4. every replica applies committed commands in the same order
 5. another node can become leader when the current leader is unavailable.
 
-This is useful when correctness depends on agreement, not merely on eventually copying data.
+## Consensus Inside Your Process
 
-## Why Use A Library?
+Many consensus systems are complete databases or separate infrastructure services. Kommander runs inside your .NET process.
 
-Many consensus systems are complete databases or separate infrastructure services. Kommander takes a different approach: it embeds the consensus machinery inside your .NET process.
-
-That model is valuable when:
+This model fits when:
 
 - your domain state and API already belong in an existing service
 - you need an ordered replicated command stream rather than a predefined database model
@@ -85,7 +83,6 @@ flowchart LR
         N3P3["Partition 3<br/>leader"]:::leader
     end
     N1 ~~~ N2 ~~~ N3
-    classDef leader fill:#008f63,color:#ffffff,stroke:#04241b
 ```
 
 Partition `0` is reserved for Kommander's system state. Application partitions start at `1`.
@@ -104,11 +101,11 @@ Choose the components that fit your deployment:
 | Test transport | In-memory |
 | Discovery | Static, dynamic, or multicast |
 
-The consensus API stays the same while the deployment details can change.
+The consensus API is the same for every combination of adapters.
 
 ### Runtime Cluster Changes
 
-Kommander supports capabilities commonly needed after the first deployment:
+After the first deployment, you can:
 
 - add nodes as non-voting learners and promote them after catch-up
 - remove members through a committed cluster roster
@@ -118,8 +115,6 @@ Kommander supports capabilities commonly needed after the first deployment:
 - fence stale routing decisions with partition generations
 - redistribute partition leaders by count and measured load
 - drain leadership away from nodes with unusually slow WAL commit latency.
-
-These features let the cluster adapt without treating its initial membership and partition layout as permanent.
 
 ### Storage Efficiency And Backpressure
 
@@ -133,7 +128,7 @@ The optional leader balancer can also move leadership away from a node whose WAL
 
 The network transports support TLS-aware configuration, shared-secret request authentication, replay protection, and mutual TLS for per-node transport identity. gRPC and REST deployments can use client certificates and SHA-256 thumbprint pinning when cluster nodes need to authenticate each other during the TLS handshake.
 
-Metrics and structured logs expose partition queue depth, WAL queue depth and batching, operation latency by class, stale completions, heartbeat and election delay, leader-balancer behavior, and admission rejections. The goal is to make slow or degraded behavior explainable during load tests and production incidents.
+Metrics and structured logs expose partition queue depth, WAL queue depth and batching, operation latency by class, stale completions, heartbeat and election delay, leader-balancer behavior, and admission rejections. Use them to explain slow or degraded behavior during load tests and production incidents.
 
 ### Testing Without A Separate Cluster
 
@@ -147,14 +142,16 @@ The suite runs against a five-node cluster and includes:
 
 - a linearizable compare-and-set register workload checked with Knossos
 - a log-append workload that checks replica agreement, acknowledged-entry durability, uniqueness, exactly-once apply, and monotonic application
-- nemeses for network partitions, process kills, pauses, and membership leave/join churn
+- nemeses for network partitions, process kills, pauses, membership leave/join churn, and clock skew
 - gRPC as the default transport path, with REST available as a transport option.
 
-Green Jepsen runs are an important milestone because they show these workloads did not find stale reads, lost acknowledged entries, divergent logs, duplicate application, or ordering anomalies under the tested fault schedules. They are not a proof that every possible application workload is anomaly-free; they are strong evidence that Kommander's consensus path behaves correctly under the failures the suite models.
+A green run shows that these workloads found no stale reads, lost acknowledged entries, divergent logs, duplicate application, or ordering anomalies under that run's fault schedule. It is not a proof of correctness.
+
+The suite has found real defects, including two different entries committed at one log index. The project fixed that one. A related finding, an acknowledged append missing from every replica, has not recurred since that fix, and its root cause is probably the same defect but is not proven. [FINDINGS.md](https://github.com/kahunakv/kommander-jepsen/blob/main/FINDINGS.md) records each finding and its status.
 
 ## What Your Application Still Owns
 
-Kommander is not a finished database. It deliberately does not define:
+Kommander is not a finished database. It does not define:
 
 - your public API
 - your command and serialization format
@@ -164,11 +161,11 @@ Kommander is not a finished database. It deliberately does not define:
 - how clients find or route to the current partition leader
 - how application state moves when a partition is split or merged.
 
-This boundary gives you flexibility, but it also means adopting Kommander is an architectural choice. You are building a replicated state machine with the library, not installing a ready-made data product.
+This boundary gives you flexibility, and it makes Kommander an architectural choice: you build a replicated state machine with the library.
 
 ## Good Fits
 
-Kommander is a strong fit for:
+Kommander fits these workloads:
 
 - replicated control planes
 - partitioned metadata and routing services
@@ -202,13 +199,15 @@ Consensus improves safety, but it has costs:
 - membership, timeouts, storage, security, and monitoring need production configuration
 - partitioning increases throughput only when work can be divided cleanly.
 
-Kommander provides the mechanisms and diagnostics for those concerns. It does not remove the need to design around them.
+Kommander gives mechanisms and diagnostics for these costs. Your design must still account for them.
 
 ## License And Status
 
 Kommander uses the MIT license. It can be used, modified, and distributed in commercial or internal applications without a copyleft requirement, subject to the license notice and terms.
 
 Kommander is designed for production-oriented embedded coordination. Evaluate configuration, storage, security, monitoring, and operational behavior against your production requirements before adoption.
+
+Three kinds of evidence back the consensus path, and each covers a limited scope. Jepsen tests a real five-node cluster under injected faults. Deterministic simulation runs real three-node clusters in one process, with simulated time, network, and disk. TLA+ models in the repository's `formal/` folder cover the commit and durability path of a small configuration. None of them is a proof that your deployment is correct.
 
 ## Used By
 
@@ -219,7 +218,7 @@ Kommander is used by:
 
 ## Where To Go Next
 
-- New to consensus: read [Kommander And Raft](./intro.md)
+- New to consensus: read [Kommander](./intro.md)
 - Ready to try it: follow [Getting Started](./getting-started.md)
 - Evaluating the design: read the [Architecture Overview](./architecture/overview.md)
 - Looking for concrete applications: browse the [Recipes](./recipes.md)

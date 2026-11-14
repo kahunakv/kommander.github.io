@@ -1,6 +1,6 @@
 # Replicating Logs
 
-Replication is how your service makes a decision durable on more than one node. Your code proposes a command on the partition leader. Kommander stores the command on a quorum of replicas and only then reports success. Every replica of the partition then receives the committed commands in the same order. If the leader fails after the commit, the command is not lost.
+Replication is how your service makes a decision durable on more than one node. Your code proposes a command on the partition leader. Kommander stores the command on a quorum of replicas and only then reports success. Every replica of the partition then receives the committed commands in the same order. With a durable WAL adapter and `syncWrites` on, the default for `RocksDbWAL` and `SqliteWAL`, a leader failure after the commit does not lose the command. `InMemoryWAL` does no fsync, and a durable adapter with `syncWrites: false` can lose acknowledged writes in a crash.
 
 This page covers `ReplicateLogs`, the main write API of Kommander, and the result that it returns.
 
@@ -51,6 +51,10 @@ Examine `Success` and `Status` in your first integration. Use `TicketId` when yo
 
 Treat `ProposalOutcomeUnknown` and `ProposalTimeout` as indeterminate outcomes. The proposal may already exist in the log and may still commit under a later leader. Do not assume the write failed. Use an idempotency key in your application command, or read the replicated state before retrying a non-idempotent operation.
 
+A `cancellationToken` that fires while the call waits for the outcome is indeterminate in the same way. The call throws `OperationCanceledException`, but the proposal stays in the log and can still commit.
+
+`NodeIsNotLeader` from `ReplicateLogs` is a definite rejection. Nothing was appended, so you can safely route the request to the leader and retry.
+
 `ProposalTimeout` is controlled by `RaftConfiguration.ProposalTimeout`, which defaults to `10 s`. It bounds how long the caller waits; it does not cancel the proposal inside Raft. A write can time out for the caller after it became durable on a quorum but before the original leader delivered the reply.
 
 ## Manual Commit And Rollback
@@ -72,6 +76,10 @@ if (proposal.Success)
         await raft.CommitLogs(1, proposal.TicketId);
 }
 ```
+
+:::warning A planned rollback can fail
+A proposal that a quorum stored can outlive its leader. If the leader changes before you commit or roll back, the new leader can inherit the entry and commit it. Your state machine must handle a command that you meant to roll back.
+:::
 
 A generation fence protects a partition from a write with an old generation number. Pass `expectedGeneration` explicitly if you use a generation fence with elastic partitions. Prefer named arguments. The order of the optional parameters then stays clear:
 
@@ -118,6 +126,8 @@ sequenceDiagram
 
 ## Checkpoints
 
+A checkpoint shortens restart replay and lets compaction remove older log entries. A restart then redelivers only the entries after the checkpoint, so your state below it must be durable first. See [Checkpointing And Recovery](checkpointing-and-recovery.md).
+
 Replicate a checkpoint for a user partition:
 
 ```csharp
@@ -138,4 +148,6 @@ string endpoint = await raft.WaitForLeader(1, cancellationToken);
 
 `AmILeaderQuick` examines the cached partition state. `AmILeader` waits for a maximum of the internal leadership timeout. `WaitForLeader` returns the endpoint of the elected leader, or it throws a `RaftException`.
 
-Do not write to the WAL directly if the local node is not the leader. The WAL is the write-ahead log. Route the request to the leader, or retry later. Raft safety depends on writes through the partition leader.
+`AmILeader` and `AmILeaderQuick` report what the local node believes. A leader cut off from its peers keeps answering `true` until it hears about a newer term. This is safe for writes, because `ReplicateLogs` still needs a quorum, and a follower answers `NodeIsNotLeader`. It is not safe for reads: before a read that must see every committed write, wait for a `true` result from `ConfirmLeadershipAsync`.
+
+Do not write to the WAL directly if the local node is not the leader. Route the request to the leader, or retry later. Raft safety depends on writes through the partition leader.

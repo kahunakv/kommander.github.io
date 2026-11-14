@@ -28,10 +28,12 @@ Treat workflow transitions as committed decisions. The leader for a workflow par
 
 The usual flow is:
 
-1. Load the current workflow state from your projection.
+1. Read the partition term, then load the current workflow state from your projection.
 2. Decide the next valid transition.
-3. Commit that transition through Kommander.
+3. Commit that transition through Kommander, fenced by that term.
 4. Let workers perform any follow-up activity after the transition is committed.
+
+The projection can be stale, and Kommander does not check your preconditions. Two safeguards handle this. The `expectedTerm` fence rejects the write if this node's term changed after you read the state. The apply step rejects a transition whose `FromState` is not the current state, so every replica makes the same decision.
 
 ```mermaid
 flowchart LR
@@ -40,7 +42,7 @@ flowchart LR
     Commit --> Apply["OnReplicationReceived: ApplyTransition"]
     Apply --> Proj
     Commit -. "after commit" .-> Work["Workers run follow-up activity"]
-    Restart(["Process restart"]) --> Restore["OnLogRestored replays transitions"]
+    Restart(["Process restart"]) --> Restore["OnLogRestored replays transitions after the last checkpoint"]
     Restore --> Proj
 ```
 
@@ -52,9 +54,10 @@ record WorkflowTransition(
     string Reason
 );
 
-int partitionId = raft.GetPartitionKey($"workflows/{workflowId}");
+int partitionId = raft.GetPrefixPartitionKey($"workflows/{workflowId}");
+long term = raft.GetPartitionTerm(partitionId);
 
-await raft.ReplicateLogs(
+RaftReplicationResult result = await raft.ReplicateLogs(
     partitionId,
     "WorkflowTransition",
     JsonSerializer.SerializeToUtf8Bytes(new WorkflowTransition(
@@ -63,18 +66,34 @@ await raft.ReplicateLogs(
         "ShipmentRequested",
         "Inventory reserved"
     )),
+    expectedTerm: term,
     cancellationToken: cancellationToken
 );
+
+if (result.Status is RaftOperationStatus.ProposalTimeout or RaftOperationStatus.ProposalOutcomeUnknown)
+{
+    // The transition may still commit. Read the projection again before you retry.
+    return;
+}
+
+if (!result.Success)
+{
+    // For example NodeIsNotLeader or TermMismatch. Route to the leader, or decide again.
+    return;
+}
 ```
+
+`GetPrefixPartitionKey` hashes the whole key, so workflows spread across partitions. `GetPartitionKey` would hash only `workflows`, which sends every workflow to one partition.
 
 ## Applying State
 
-The callback updates the local workflow projection. On restart, `OnLogRestored` can replay the same transitions so the process knows where each workflow stopped.
+The callback updates the local workflow projection. On restart, `OnLogRestored` redelivers the transitions after the last checkpoint. Keep the state from older transitions in durable storage, so the process knows where each workflow stopped.
 
 ```csharp
 raft.OnReplicationReceived += (partitionId, log) =>
 {
-    if (log.Type == "WorkflowTransition")
+    // ApplyTransition ignores a transition whose FromState is not the current state.
+    if (log.LogType == "WorkflowTransition")
         workflowProjection.ApplyTransition(log.LogData!);
 
     return Task.FromResult(true);
@@ -90,4 +109,4 @@ Kommander stores the ordered transitions. Your application owns the state machin
 - Keep external calls outside the callback. The callback should update state quickly.
 - Store enough transition data to resume safely after restart.
 - Use idempotency keys when workflow steps call external systems.
-- Rehydrate workflow projections from `OnLogRestored` before accepting new work.
+- Load the durable projection and apply what `OnLogRestored` redelivers before accepting new work.

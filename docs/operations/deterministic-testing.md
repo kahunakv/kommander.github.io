@@ -55,7 +55,7 @@ The simulation suite uses three categories:
 
 `DSTRandom` is not a cheap pass/fail substitute for unit tests. A failure is usually a lead with a plan artifact, a reproduction rate, and a cluster state to investigate.
 
-A nightly job runs the random DST search to keep looking for rare consensus, recovery, and timing issues after GA. The job is intentionally heavier than pull-request checks: it spends more time exploring seeds and snapshot/compaction paths, then leaves plan artifacts when it finds something worth replaying.
+A nightly job runs the random DST search to keep looking for rare consensus, recovery, and timing issues. The job is intentionally heavier than pull-request checks: it spends more time exploring seeds and snapshot/compaction paths, then leaves plan artifacts when it finds something worth replaying.
 
 ## Plans And Regression Corpus
 
@@ -174,25 +174,13 @@ Generated simulation runs record useful operational data about the run itself:
 
 ## Focused Test Areas
 
-The current test tree includes several useful slices:
-
-- `Kommander.Tests.Simulation`: simulation and replay.
-- `Kommander.Tests.Simulation.Scenarios.Random`: seeded random scenarios and failure reports.
-- `Kommander.Tests.Chaos`: real in-memory clusters with nemesis transport rules, hash-chain divergence checks, continuous invariants, and detailed failure reports.
-- `Kommander.Tests.Scheduler`: partition executor, fair schedulers, timer service, transport batching, and system coordinator behavior.
-- `Kommander.Tests.RaftSafety`: election safety, commit monotonicity, stale completion handling, log matching, and system restore behavior.
-- `Kommander.Tests.WAL`: RocksDB, SQLite, and automatic compaction coverage.
+[Testing](testing.md) lists the main test slices and their filter commands.
 
 ## Useful Commands
 
 ```shell
 dotnet test Kommander.Tests/Kommander.Tests.csproj --filter Category=DSTSmoke
 dotnet test Kommander.Tests/Kommander.Tests.csproj --filter Category=DSTRandom
-dotnet test Kommander.Tests/Kommander.Tests.csproj --filter FullyQualifiedName~Kommander.Tests.Simulation
-dotnet test Kommander.Tests/Kommander.Tests.csproj --filter FullyQualifiedName~Kommander.Tests.Scheduler
-dotnet test Kommander.Tests/Kommander.Tests.csproj --filter FullyQualifiedName~Kommander.Tests.RaftSafety
-dotnet test Kommander.Tests/Kommander.Tests.csproj --filter FullyQualifiedName~Kommander.Tests.WAL
-dotnet test Kommander.Tests/Kommander.Tests.csproj --filter Category=ChaosSmoke
 ```
 
 Replay promoted plans from a captured artifact directory:

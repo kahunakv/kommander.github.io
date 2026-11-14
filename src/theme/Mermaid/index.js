@@ -103,12 +103,25 @@ const palettes = {
   },
 };
 
+// Fill for nodes a diagram marks with `:::leader` (for example a partition
+// leader), so diagrams never hard-code colors.
+const leaderColors = {
+  light: {fill: '#008f63', stroke: '#04241b', text: '#ffffff'},
+  dark: {fill: '#00d892', stroke: '#8fdcc0', text: '#04241b'},
+};
+
 // Rounded corners for plain nodes and subgraphs.
-const themeCSS = `
+function themeCSS(colorMode) {
+  const leader = leaderColors[colorMode];
+  return `
   .node rect, .node .label-container { rx: 8px; ry: 8px; }
   .cluster rect { rx: 12px; ry: 12px; }
   .cluster-label .nodeLabel { font-weight: 700; }
+  .node.leader rect, .node.leader polygon, .node.leader path { fill: ${leader.fill}; stroke: ${leader.stroke}; }
+  .node.leader .nodeLabel, .node.leader .nodeLabel p { color: ${leader.text}; }
+  .node.leader text { fill: ${leader.text}; }
 `;
+}
 
 function useKommanderMermaidConfig() {
   const {colorMode} = useColorMode();
@@ -117,7 +130,7 @@ function useKommanderMermaidConfig() {
     () => ({
       ...config,
       themeVariables: {...palettes[colorMode], ...config.themeVariables},
-      themeCSS: `${themeCSS}${config.themeCSS ?? ''}`,
+      themeCSS: `${themeCSS(colorMode)}${config.themeCSS ?? ''}`,
     }),
     [colorMode, config],
   );

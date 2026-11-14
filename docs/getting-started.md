@@ -4,19 +4,21 @@ sidebar_position: 2
 
 # Getting Started
 
-This page takes you from an empty project to a node that joins a cluster and replicates one command. At the end, you know the parts that every Kommander node needs, and where your own code connects to them. Use it to check your setup. Then continue to the guides to design a real service.
+This page takes you from an empty project to three local nodes that form a cluster and replicate one command. At the end, you know the parts that every Kommander node needs, and where your own code connects to them. Use it to check your setup. Then continue to the guides to design a real service.
 
-:::tip Ready for a complete application?
-If you already understand the minimal setup and want to go deeper, jump to [Advanced Tutorial: Build A Replicated Key/Value Service](guides/advanced-replicated-simpledb.md). It covers a three-node service, partition routing, leader redirects, durable application state, recovery, and failure testing.
+:::tip Complete application tutorial
+For a full service, read [Advanced Tutorial: Build A Replicated Key/Value Service](guides/advanced-replicated-simpledb.md). It covers a three-node service, partition routing, leader redirects, durable application state, recovery, and failure testing.
 :::
 
-Install Kommander from NuGet:
+Create an ASP.NET Core project and install Kommander from NuGet. Kommander targets .NET 8 and .NET 10:
 
 ```shell
+dotnet new web -n KommanderDemo
+cd KommanderDemo
 dotnet add package Kommander
 ```
 
-Or with the NuGet Package Manager Console:
+Or install the package with the NuGet Package Manager Console:
 
 ```powershell
 Install-Package Kommander
@@ -24,7 +26,7 @@ Install-Package Kommander
 
 ## Minimal Node
 
-This example creates one node using static discovery, RocksDB storage, and gRPC communication. In a real cluster, run one `RaftManager` per node with a unique host, port, node id, and a discovery list containing the other nodes.
+This example runs one node in each process, with static discovery, RocksDB storage, and gRPC communication. A node needs a host because its peers call it over the network, so the example also runs a small ASP.NET Core server.
 
 This sample does not build a database by itself. It shows the minimum pieces needed to join a Raft cluster and replicate one application command. The command is just bytes plus a string `type`; your service decides how to decode and apply it.
 
@@ -34,18 +36,24 @@ Before reading the code, keep these roles in mind:
 - `StaticDiscovery` lists the peer nodes in the cluster.
 - `RocksDbWAL` stores Raft log entries durably.
 - `GrpcCommunication` sends Raft messages to other nodes.
+- `MapGrpcRaftRoutes` receives Raft messages from other nodes.
 - `OnReplicationReceived` is where your application applies committed entries.
+- `OnLogRestored` redelivers committed entries after a restart.
 
 ```mermaid
 flowchart LR
     Config["RaftConfiguration"] --> RM["RaftManager"]:::leader
+    Host["ASP.NET Core host"] -->|"receive Raft messages"| RM
     RM -->|"find peers"| Disc["StaticDiscovery"]
     RM -->|"store log entries"| WAL[("RocksDbWAL")]
     RM -->|"send Raft messages"| Comm["GrpcCommunication"]
     RM -->|"committed entries"| CB["OnReplicationReceived"]
+    RM -->|"entries after a restart"| Restore["OnLogRestored"]
     CB --> State[("Your state machine")]
-    classDef leader fill:#008f63,color:#ffffff,stroke:#04241b
+    Restore --> State
 ```
+
+Replace the contents of `Program.cs`:
 
 ```csharp
 using System.Text;
@@ -55,9 +63,14 @@ using Kommander.Data;
 using Kommander.Discovery;
 using Kommander.Time;
 using Kommander.WAL;
-using Microsoft.Extensions.Logging;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
 
-ILoggerFactory loggerFactory = LoggerFactory.Create(builder => builder.AddConsole());
+// Run as: dotnet run -- <node id> <port> <peer endpoint> <peer endpoint>
+int nodeId = int.Parse(args[0]);
+int port = int.Parse(args[1]);
+
+ILoggerFactory loggerFactory = LoggerFactory.Create(builder =>
+    builder.AddConsole().SetMinimumLevel(LogLevel.Warning));
 ILogger<IRaft> logger = loggerFactory.CreateLogger<IRaft>();
 
 // Every node needs a stable identity and an advertised endpoint.
@@ -65,26 +78,24 @@ ILogger<IRaft> logger = loggerFactory.CreateLogger<IRaft>();
 // partitions greater than 0, starting with partition 1.
 RaftConfiguration configuration = new()
 {
-    NodeName = "node-1",
-    NodeId = 1,
+    NodeName = $"node-{nodeId}",
+    NodeId = nodeId,
     Host = "localhost",
-    Port = 8001,
-    InitialPartitions = 8
+    Port = port,
+    InitialPartitions = 8,
+    // The default is https://. Cleartext suits this local demo only.
+    GrpcScheme = "http://"
 };
 
 IRaft raft = new RaftManager(
     configuration,
     // StaticDiscovery is the simplest cluster membership option: list the peers
     // this node should contact. Do not include the local node in this list.
-    new StaticDiscovery([
-        new RaftNode("localhost:8002"),
-        new RaftNode("localhost:8003")
-    ]),
+    new StaticDiscovery([.. args[2..].Select(endpoint => new RaftNode(endpoint))]),
     // The WAL stores Raft log entries before they are applied to your state
     // machine, so proposed and committed work can be restored after a restart.
-    new RocksDbWAL(path: "./data", revision: "node-1", logger),
+    new RocksDbWAL(path: "./data", revision: $"node-{nodeId}", logger),
     // The communication adapter must match the endpoints exposed by your host.
-    // For gRPC, map the routes shown in the Hosting Endpoints guide.
     new GrpcCommunication(),
     // Proposal tickets use hybrid logical clock timestamps for causal ordering.
     new HybridLogicalClock(),
@@ -96,16 +107,40 @@ IRaft raft = new RaftManager(
 raft.OnReplicationReceived += (partitionId, log) =>
 {
     string payload = Encoding.UTF8.GetString(log.LogData ?? []);
-    Console.WriteLine($"{partitionId}: {log.Id} {log.Type} {log.LogType} {payload}");
+    Console.WriteLine($"Applied {partitionId}: {log.Id} {log.LogType} {payload}");
     return Task.FromResult(true);
 };
 
-// Join starts discovery, restores WAL state, initializes partitions, and begins
-// leader election and heartbeat processing.
-using CancellationTokenSource joinTimeout = new(TimeSpan.FromSeconds(30));
-await raft.JoinCluster(joinTimeout.Token);
+// After a restart, Kommander redelivers committed entries that follow the
+// last checkpoint here. Rebuild state from them the same way.
+raft.OnLogRestored += (partitionId, log) =>
+{
+    Console.WriteLine($"Restored {partitionId}: {log.Id} {log.LogType}");
+    return Task.FromResult(true);
+};
 
-using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+// Peers reach this node through these routes, so the host must be listening
+// before the join starts. gRPC without TLS needs an HTTP/2-only endpoint.
+WebApplicationBuilder builder = WebApplication.CreateBuilder();
+builder.Logging.SetMinimumLevel(LogLevel.Warning);
+builder.WebHost.ConfigureKestrel(kestrel =>
+    kestrel.ListenLocalhost(port, listen => listen.Protocols = HttpProtocols.Http2));
+builder.Services.Configure<HostOptions>(options =>
+    options.ShutdownTimeout = TimeSpan.FromSeconds(5));
+builder.Services.AddSingleton<IRaft>(raft);
+builder.Services.AddKommanderGrpc();
+
+WebApplication app = builder.Build();
+app.MapGrpcRaftRoutes();
+await app.StartAsync();
+
+// Join starts discovery, restores WAL state, and waits until the system
+// partition has committed the partition map and started the user partitions.
+await raft.JoinCluster();
+
+// Join does not wait for an election. Wait for partition 1 to have a leader.
+using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
+string leader = await raft.WaitForLeader(1, timeout.Token);
 
 // Only the leader for a partition can accept new proposals for that partition.
 if (await raft.AmILeader(1, timeout.Token))
@@ -123,22 +158,62 @@ if (await raft.AmILeader(1, timeout.Token))
         ? $"Committed log #{result.LogIndex}"
         : $"Replication failed: {result.Status}");
 }
+else
+{
+    Console.WriteLine($"Partition 1 is led by {leader}");
+}
 
-// LeaveCluster stops timers, partition executors, transport dispatch, and
-// fair WAL schedulers. Passing dispose also disposes owned resources.
-await raft.LeaveCluster(dispose: true);
+// Keep serving peers until Ctrl+C. The process stops without calling
+// LeaveCluster, so this node stays in the cluster roster.
+await app.WaitForShutdownAsync();
 ```
 
-When this node is the leader for partition `1`, the sample runs this sequence:
+:::warning Local demo only
+This sample sends Raft traffic in cleartext and does not authenticate peers, so it binds to loopback only. Anything that can reach an unauthenticated node can forge log entries and votes. Before you leave one machine, follow [Security And Authentication](guides/security-and-authentication.md) and keep the default `GrpcScheme` of `https://`.
+:::
+
+## Run Three Nodes
+
+A majority of the nodes must be up before the cluster can elect a leader, so one node alone cannot finish `JoinCluster`. Start each node in its own terminal, within 60 seconds:
+
+```shell
+dotnet run -- 1 8001 localhost:8002 localhost:8003
+```
+
+```shell
+dotnet run -- 2 8002 localhost:8001 localhost:8003
+```
+
+```shell
+dotnet run -- 3 8003 localhost:8001 localhost:8002
+```
+
+Until the peers are up, each node logs `JoinCluster: waiting for initialization` and connection errors. Once the cluster forms, the node that leads partition `1` prints the following:
+
+```text
+Committed log #1
+Applied 1: 1 Greeting Hello from Kommander
+```
+
+The two other nodes print the leader that they found, and they apply the same entry:
+
+```text
+Partition 1 is led by localhost:8001
+Applied 1: 1 Greeting Hello from Kommander
+```
+
+The node that leads partition `1` runs this sequence:
 
 ```mermaid
 sequenceDiagram
     participant App as Your code
     participant R as RaftManager (leader)
     participant W as RocksDbWAL
-    participant F as Followers (8002, 8003)
+    participant F as Followers
     App->>R: JoinCluster
-    Note over R: Restore WAL, initialize partitions, elect leaders
+    Note over R: Restore WAL, start partitions. No election is awaited
+    App->>R: WaitForLeader(1)
+    R-->>App: Leader endpoint
     App->>R: AmILeader(1)
     R-->>App: true
     App->>R: ReplicateLogs(1, "Greeting", data)
@@ -153,12 +228,23 @@ sequenceDiagram
     and
         R-)F: Commit, followers apply the entry
     end
-    App->>R: LeaveCluster(dispose: true)
 ```
 
-If this node is not the leader for partition `1`, the sample does not replicate anything. In a real service, you can call `WaitForLeader` to find the leader endpoint and route the client request there, or let clients retry against another node.
+A node that does not lead partition `1` replicates nothing. In a real service, route the client request to the endpoint that `WaitForLeader` returns, or let clients retry against another node. `AmILeader` reports what this node believes, so a former leader can still answer `true` for a short time. It cannot commit a write, because a write needs a quorum. See [Leadership](guides/replicating-logs.md#leadership) for reads.
 
-If you omit the `JoinCluster` cancellation token, Kommander still applies an internal 60-second timeout while waiting for cluster initialization.
+`JoinCluster` waits for the system partition to commit the partition map and to start the user partitions. `RaftConfiguration.JoinTimeout`, 60 seconds by default, always limits that wait and throws a `TimeoutException`. A cancellation token that you pass can end the wait sooner.
+
+## Stop A Node
+
+Press Ctrl+C. The sample stops without changing the cluster roster, so the node remains a member and the cluster still counts it toward the quorum. Start it again with the same command, and `OnLogRestored` redelivers the committed entries that follow the last checkpoint. If a node stays down longer than `DeadMemberEvictionGrace`, 10 minutes by default, the cluster can evict it.
+
+`LeaveCluster` is different, so do not use it for a routine restart:
+
+```csharp
+await raft.LeaveCluster(dispose: true);
+```
+
+It first tries to commit the removal of this node from the roster, and then stops timers, partition executors, transport dispatch, and fair WAL schedulers. It stops the node even if the removal did not commit. Call it when the node leaves the cluster for good. See [Graceful Leave And Decommission](guides/dynamic-cluster-membership.md#graceful-leave-and-decommission).
 
 ## Next Steps
 

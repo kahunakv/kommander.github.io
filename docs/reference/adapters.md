@@ -24,7 +24,6 @@ flowchart LR
     ID --> Static["StaticDiscovery"]
     ID --> Dyn["DynamicDiscovery"]
     ID --> Multi["MulticastDiscovery"]
-    classDef leader fill:#008f63,color:#ffffff,stroke:#04241b
 ```
 
 Common choices:
@@ -38,10 +37,10 @@ Common choices:
 
 | Adapter | Use case |
 | --- | --- |
-| `RocksDbWAL` | Durable production-oriented storage backed by RocksDB. |
-| `SqliteWAL` | Durable embedded storage backed by SQLite. |
-| `SolariumWAL` | External durable adapter supplied by `Solarium.Kommander`. Implemented in .NET without the native RocksDB library. |
-| `InMemoryWAL` | Tests and simulations only. Data is lost when the process exits. |
+| `RocksDbWAL` | Durable production-oriented storage backed by RocksDB. Detects lost acknowledged writes and storage corruption. |
+| `SqliteWAL` | Durable embedded storage backed by SQLite shard databases. Does not run the detection checks that `RocksDbWAL` runs. |
+| `SolariumWAL` | External durable adapter supplied by the `SolariumDb.Kommander` package. Implemented in .NET without the native RocksDB library. |
+| `InMemoryWAL` | Tests, simulations, and browser builds, where it is the only built-in WAL. It does no fsync, and data is lost when the process exits. |
 
 ```csharp
 IWAL rocks = new RocksDbWAL("./data", "node-1", logger);
@@ -63,6 +62,19 @@ IWAL solarium = new SolariumWAL(
 ```
 
 Its data directory is not compatible with a `RocksDbWAL` directory, even though both adapters expose the same logical Raft behavior. See [Solarium WAL](../operations/solarium-wal.md) for setup, durability, metrics, migration cautions, and tuning ownership.
+
+### Choosing RocksDbWAL Or SqliteWAL
+
+With `syncWrites: true`, both adapters fsync the term and the vote before the vote reply, and fsync log writes before they acknowledge them. They differ in what a node can detect after a storage fault, and in how they store a vote:
+
+| Behavior | `RocksDbWAL` | `SqliteWAL` |
+| --- | --- | --- |
+| Acknowledged-presence watermark: a restore that finds fewer entries than the node acknowledged quarantines the partition | Yes | No, the check is inert |
+| Sync ledger: detects a log file truncated or lost after its fsync | Yes | No |
+| Fail-stop on corruption: the engine refuses writes, and its partitions stop leading, voting, and acknowledging | Yes | No |
+| Compaction floor that survives a restart | Yes | No, it reports `0` |
+
+The missing checks mean `LostAcknowledgedEntriesPolicy` never triggers on `SqliteWAL`, and `GetPartitionStorageHealth` never reports `LostAcknowledgedEntries` or `EngineFailed` for it. Choose `RocksDbWAL` when you want the node to detect and refuse to serve from damaged storage.
 
 ### RocksDB Shared Memory Resources
 
@@ -137,7 +149,7 @@ IWAL sqlite = new SqliteWAL(
 );
 ```
 
-Use fewer shards when write batching and fsync reduction matter most. Use more shards when independent SQLite shard concurrency matters more. The shard count is persisted the first time the directory is initialized; changing it later would remap partitions, so reopening an existing directory with a different non-zero shard count fails fast.
+Use fewer shards when write batching and fsync reduction matter most. Use more shards when independent SQLite shard concurrency matters more. The shard count is persisted the first time the directory is initialized; changing it later would remap partitions, so reopening an existing directory with a different non-zero shard count fails fast. This argument is the only control: `RaftConfiguration.SqliteWalShardCount` has no effect.
 
 Both durable adapters also support `syncWrites: false` for benchmarks and some CI scenarios:
 
@@ -148,6 +160,8 @@ IWAL fastSqlite = new SqliteWAL("./data", "node-1", logger, syncWrites: false);
 
 With `syncWrites: false`, acknowledged writes may still be lost on process or machine crash. Use that mode only when crash durability is not part of what you are validating.
 
+### Custom WAL Adapters
+
 Custom adapters implement `IWAL`.
 
 ```csharp
@@ -157,11 +171,22 @@ public interface IWAL : IDisposable
     List<RaftLog> ReadLogsRange(int partitionId, long startLogIndex, int maxEntries = int.MaxValue);
     List<RaftLog> ReadLogsRange(int partitionId, long startLogIndex, int maxEntries, long maxBytes);
     long GetTermAt(int partitionId, long logIndex);
-    RaftOperationStatus Write(List<(int partitionId, List<RaftLog> logs)> logs);
-    RaftOperationStatus Write(List<(int partitionId, List<RaftLog> logs)> logs, bool sync);
+    RaftOperationStatus Write(List<(int, List<RaftLog>)> logs);
+    RaftOperationStatus Write(List<(int, List<RaftLog>)> logs, bool sync);
+    RaftOperationStatus Write(
+        List<(int, List<RaftLog>)> logs,
+        bool sync,
+        IReadOnlyDictionary<int, long>? acknowledgedPresence
+    );
+    long GetAcknowledgedPresence(int partitionId);
+    bool SetAcknowledgedPresence(int partitionId, long value);
+    string? GetFailStopReason();
+    string? GetLostSyncedWritesReason(int partitionId);
+    bool MarkLostSyncedWritesReconciled(int partitionId);
     long GetMaxLog(int partitionId);
     long GetCurrentTerm(int partitionId);
     long GetLastCheckpoint(int partitionId);
+    long GetCompactionFloor(int partitionId);
     int CountPersistedLogs(int partitionId);
     int CountRemovableLogs(int partitionId);
     string? GetMetaData(string key);
@@ -183,18 +208,39 @@ public interface IWAL : IDisposable
     (RaftOperationStatus Status, bool SuffixTruncated) InstallSnapshotBoundary(
         int partitionId,
         long snapshotIndex,
-        long lastIncludedTerm
+        long lastIncludedTerm,
+        bool sync
     );
 }
 ```
 
-Several methods have default implementations in the source interface to keep simple test adapters compatible:
+Every adapter must follow this concurrency contract:
+
+- All methods must be safe to call from several threads at once on the same instance.
+- A read for a partition must observe every write that completed before the read began.
+- `Write` is atomic per partition: all of a partition's logs in the batch persist, or none do. It overwrites an entry with the same partition and id. Atomicity across partitions depends on the adapter: `RocksDbWAL` writes one atomic batch, and `SqliteWAL` commits one transaction per shard.
+- `RaftLog.Id` orders a partition's log, not insertion order. Every read path must return logs sorted by id, ascending.
+- `TruncateLogsAfterAndGetMax` must delete and read the max under one acquisition of the write guard, so no concurrent write lands between them.
+- `DeletePartitionWAL` must be idempotent and must not touch another partition.
+
+Return values also carry meaning. `GetCurrentTerm` returns the term of the entry with the highest id, or `0` when the partition is empty. `GetMaxLog` returns `0` when it is empty. `GetLastCheckpoint` returns `-1` when no committed checkpoint exists.
+
+Several methods have default implementations in the source interface to keep simple test adapters compatible. A durable adapter must not keep these two defaults, because they can lose data:
+
+- `TruncateProposedLogsAfter` defaults to the blanket `TruncateLogsAfter`. Followers call it to clean up an append's tail, and entries can arrive out of order, so a blanket delete can remove committed entries that already landed. That loses quorum-acknowledged data and leaves a replica that reports a committed frontier above a hole. Delete only `Proposed` and `ProposedCheckpoint` entries.
+- `InstallSnapshotBoundary` defaults to a non-atomic sequence of `GetTermAt`, `TruncateLogsAfter`, and `Write`, intended for test fakes. Install the boundary in one atomic transaction or batch, and honor `sync`. The method must decide whether to keep or truncate the suffix itself, from the stored term at `snapshotIndex`.
+
+The other defaults are safe, but some cost performance or turn off a check:
 
 - `ReadLogsRange(..., maxBytes)` can delegate to the entry-count overload, but durable adapters should enforce the byte cap during the scan so backfill does not materialize oversized batches.
 - `Write(..., sync)` can delegate to `Write(...)`; durable adapters should honor `sync: false` for commit-marker batches used by the single-fsync fast path.
 - `GetTermAt` can use `ReadLogsRange`, but durable adapters should implement a scalar lookup so log-matching checks do not read payloads.
-- `PersistHardState` and `TryGetHardState` use metadata keys by default. Durable adapters must make `SetMetaData` return `false` on storage failure instead of throwing, because election code will not solicit votes or grant a vote that it could not record.
-- `PersistHlcFloor` and `GetHlcFloor` use metadata keys by default. Durable adapters should persist this floor with the same crash-safety expectations as hard state metadata. On restore, Kommander merges the floor into the local hybrid logical clock before it can mint new proposal timestamps.
+- `PersistHardState` and `TryGetHardState` use metadata keys by default. A durable adapter's `SetMetaData` must therefore fsync before it returns `true`, under its configured `syncWrites`. A vote that reaches the candidate but not the disk lets the node grant a second candidate the same term after a power loss: two leaders in one term, and committed entries overwritten. `SetMetaData` must also return `false` on storage failure instead of throwing, because election code will not solicit votes or grant a vote that it could not record.
+- `PersistHlcFloor` and `GetHlcFloor` use metadata keys by default. On restore, Kommander merges the floor into the local hybrid logical clock before it can mint new proposal timestamps.
+- `Write(logs, sync, acknowledgedPresence)`, `GetAcknowledgedPresence`, and `SetAcknowledgedPresence` default to keeping no watermark, which makes the lost-entries check inert. To support it, write the watermark atomically with the rows, and clamp it on every path that removes rows, or the next restore reports a loss that never happened.
+- `GetFailStopReason` defaults to `null`, meaning the adapter never fail-stops. Return a non-null reason after a fault that the adapter must not try to recover from. The node then steps the partitions down and stops them voting and acknowledging.
+- `GetLostSyncedWritesReason` and `MarkLostSyncedWritesReconciled` default to keeping no record outside the log, so a log truncated after its fsync goes undetected.
+- `GetCompactionFloor` defaults to `0`, which tells the caller nothing. Reporting a floor that survives a restart lets a restored node avoid a needless snapshot.
 
 The counting methods are useful for tests, diagnostics, and compaction visibility:
 
@@ -217,16 +263,21 @@ The browser/thread-free build keeps the REST client, but leaves out server trans
 
 Custom transports implement `ICommunication`.
 
-At minimum, production transports should cover:
+Nine methods have no default, so a transport does not compile without them: `Handshake`, `RequestVotes`, `Vote`, `AppendLogs`, `CompleteAppendLogs`, `BatchRequests`, `SendJoin`, `SendLeave`, and `SendSetMemberRole`.
 
-- core Raft RPCs: `Handshake`, `RequestVotes`, `Vote`, `AppendLogs`, `CompleteAppendLogs`, `BatchRequests`
-- dynamic membership RPCs: `SendJoin`, `SendLeave`
-- SWIM liveness RPCs: `SendPing`, `SendPingReq`
-- learner and backfill support: `GetRemoteFollowerLag`, `SendInstallSnapshot`
-- optional membership anti-entropy: `SendGossip`
-- join failure notification: `NotifyJoinBlocked`.
+The other eight have defaults that return a failure or do nothing. Relying on a default disables the runtime behavior behind it:
 
-Some methods have default no-op or failure-returning implementations, but relying on those defaults disables the corresponding runtime behavior.
+| Method | Effect of keeping the default |
+| --- | --- |
+| `SendPing`, `SendPingReq` | Every SWIM probe counts as failed. |
+| `SendGossip` | No membership anti-entropy, and no load reports reach peers. |
+| `GetRemoteFollowerLag` | Learner promotion skips the lag check for partitions led elsewhere. |
+| `SendInstallSnapshot` | A follower below the leader's compaction floor stays stuck. |
+| `NotifyJoinBlocked` | The joiner is not told that promotion is blocked, so it waits for `JoinPromotionStallTimeout`. |
+| `GetReadIndex` | `ConfirmLocalApplicationAsync` returns `false` on every non-leader. |
+| `ForwardReplicateLogs` | A node that does not host a partition cannot forward a proposal, so `ReplicateLogs` throws `PartitionNotHostedException`. |
+
+On the receive side, your host passes inbound requests to `RaftManager`. Use the `IRaft` transport entry points, plus `ReceiveJoin`, `ReceiveLeave`, `ReceiveSetMemberRole`, `ReceiveInstallSnapshot`, `ReceiveGossip`, `ReceivePing`, `ReceivePingReq`, and `ReceiveGetReadIndex`.
 
 `InMemoryCommunication` includes fault-injection controls for tests and simulations:
 
@@ -241,21 +292,24 @@ Directional link blocks are useful for testing asymmetric networks. A request ca
 
 ### Dynamic Membership Support
 
-Practical state today:
+The built-in transports do not all implement the same methods:
 
-- membership roster commits and join flow work on `InMemoryCommunication`, `GrpcCommunication`, and `RestCommunication`
-- graceful leave RPCs are wired on `InMemoryCommunication`, `GrpcCommunication`, and `RestCommunication`
-- cross-partition remote lag lookup for learner promotion is wired on `InMemoryCommunication`, `GrpcCommunication`, and `RestCommunication`
-- SWIM direct and indirect ping probing is wired on `InMemoryCommunication`, `GrpcCommunication`, and `RestCommunication`
-- gossip anti-entropy and leader-balancer load reports are wired on `InMemoryCommunication`, `GrpcCommunication`, and `RestCommunication`.
+| Capability | Method | `InMemoryCommunication` | `GrpcCommunication` | `RestCommunication` |
+| --- | --- | --- | --- | --- |
+| Join, leave, and role changes | `SendJoin`, `SendLeave`, `SendSetMemberRole` | Yes | Yes | Yes |
+| SWIM probes | `SendPing`, `SendPingReq` | Yes | Yes | Yes |
+| Membership gossip and load reports | `SendGossip` | Yes | Yes | Yes |
+| Remote lag lookup for learner promotion | `GetRemoteFollowerLag` | Yes | Yes | Yes |
+| Snapshot installation | `SendInstallSnapshot` | Yes | Yes | Yes |
+| Follower read index | `GetReadIndex` | Yes | Yes | No |
+| Blocked-join notification | `NotifyJoinBlocked` | Yes | No | No |
+| Proposal forwarding | `ForwardReplicateLogs` | Yes | No | No |
 
-That means:
+The last three rows change behavior in production:
 
-- gRPC and REST can still run membership commits and joins through Raft replication
-- gRPC and REST can use graceful leave through their transport RPCs
-- gRPC and REST can use remote follower lag lookups for learner promotion
-- gRPC and REST can use SWIM probing and partition quiescence
-- gRPC and REST can exchange membership gossip and leader-balancer load reports.
+- On `RestCommunication`, `ConfirmLocalApplicationAsync` fails closed: it returns `false` on every non-leader. Use `GrpcCommunication` if a follower must confirm that its applied state has caught up.
+- On gRPC and REST, a joiner whose promotion is permanently blocked does not hear about it. `JoinCluster` with seeds waits for `JoinPromotionStallTimeout` and throws `TimeoutException`, instead of failing at once.
+- On gRPC and REST, a node cannot forward a proposal for a partition it does not host. Route writes to a replica with `GetPartitionReplicas`, and handle `PartitionNotHostedException`.
 
 ## Discovery Adapters
 
@@ -263,7 +317,7 @@ That means:
 | --- | --- |
 | `StaticDiscovery` | Fixed seed/contact list. Useful for bootstrap, not as the live membership authority. |
 | `DynamicDiscovery` | Mutable in-memory contact list controlled by the application. Useful for tests and programmatic bootstrap. |
-| `MulticastDiscovery` | UDP multicast discovery on local networks. |
+| `MulticastDiscovery` | UDP multicast discovery on local networks, on the fixed group and port `239.0.0.222:1900`. `Host` must parse as an IP address. If the listener fails, it only writes to the console and stops, so the node finds no peers and `Register` reports no error. |
 
 `RedisDiscovery` is present in source as a placeholder and returns no nodes in this release. Do not use it for cluster formation.
 
@@ -277,4 +331,4 @@ public interface IDiscovery
 }
 ```
 
-With dynamic membership enabled, discovery helps nodes find contact points. The committed roster on partition `0` remains the source of truth for who actually belongs to the cluster and who counts toward quorum.
+Discovery helps nodes find contact points. The committed roster on partition `0` remains the source of truth for who actually belongs to the cluster and who counts toward quorum.

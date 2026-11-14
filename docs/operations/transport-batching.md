@@ -27,6 +27,8 @@ Batched transport traffic includes:
 
 This reduces per-message overhead and gives transports one place to send mixed Raft traffic efficiently.
 
+Each frame has two limits: up to 64 requests, and up to `MaxOutboundBatchBytes` of log payload (default 4 MiB). A request that does not fit starts the next frame, and order per peer is kept. A single request larger than the byte limit is sent alone, so an oversized entry cannot stall its partition. On gRPC, the receiver's `GrpcMaxMessageBytes` (default 16 MiB) is then the real ceiling. Creating a `RaftManager` fails if `MaxOutboundBatchBytes` is larger than `GrpcMaxMessageBytes`.
+
 ## Transport Adapters
 
 The communication contract includes:
@@ -45,9 +47,9 @@ Current adapters use that contract in different ways:
 - `RestCommunication`: HTTP JSON batch endpoint.
 - `InMemoryCommunication`: in-process batch dispatch for tests and simulations.
 
-## Operational Meaning
+## Internal Traffic And Pooling
 
-You do not usually call `BatchRequests` directly from application code. It is part of the transport layer. Internal Raft traffic shares this batching path, which reduces transport churn under load.
+Internal Raft traffic shares this batching path, which reduces transport churn under load.
 
 The gRPC transport pools short-lived batch request objects and item lists used by this path. That pooling does not change wire behavior or configuration. It reduces allocation pressure when the cluster is sending many small Raft control and replication messages.
 
@@ -85,6 +87,8 @@ This is driven by natural backpressure. Kommander does not delay an idle stream 
 | Property | Default | Description |
 | --- | ---: | --- |
 | `GrpcEnableAppendLogsCoalescing` | `false` | Enables per-stream append-log coalescing for gRPC transport. |
-| `GrpcAppendLogsMaxCoalesceBatch` | `256` | Maximum append-log items included in one coalesced gRPC batch frame. |
+| `GrpcAppendLogsMaxCoalesceBatch` | `256` | Maximum append-log items included in one coalesced gRPC batch frame. This is an item count, not a byte limit. |
+| `MaxOutboundBatchBytes` | `4 MiB` | Maximum log-payload bytes in one frame, including a coalesced frame. Values at or below `0` remove the byte limit. |
+| `GrpcMaxMessageBytes` | `16 MiB` | Maximum gRPC message size. The sender's `MaxOutboundBatchBytes` must stay below the receiver's limit. |
 
-Enable this for write-heavy clusters where per-peer gRPC stream writes or HTTP/2 frame overhead show up in profiling. If log entries are large, lower `GrpcAppendLogsMaxCoalesceBatch` so a batch does not approach the receiver's maximum message size.
+Enable this for write-heavy clusters where per-peer gRPC stream writes or HTTP/2 frame overhead show up in profiling. `MaxOutboundBatchBytes` is the setting that keeps a coalesced batch under the receiver's maximum message size, so tune that one for large log entries, not `GrpcAppendLogsMaxCoalesceBatch`.

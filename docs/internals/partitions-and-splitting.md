@@ -35,15 +35,17 @@ The call throws a `RaftException` in these conditions:
 - The source partition is `0`.
 - The local node is not the leader of the source partition.
 
+Other failures do not throw. The call returns a `RaftPartitionLifecycleResult` with `Success = false` and a `Status`, so always check the result. `PartitionLimitReached` means the partition count limit refused the split. `Errored` covers a source that is already splitting or not active, a target id that exists or was used before, and a boundary outside the source range.
+
 A `RaftSplitPlan` can set three options:
 
-- `TargetPartitionId`: the id of the new partition. If you leave it at `0`, the coordinator uses the highest current partition id plus one.
+- `TargetPartitionId`: the id of the new partition. If you leave it at `0`, the coordinator uses one past the highest id ever handed out, so the id of a removed partition is never reused. An explicit id that was already handed out is refused.
 - `HashBoundary`: the first hash value of the new partition. If you leave it empty, the coordinator uses the midpoint of the source range.
-- `TargetRoutingMode`: `HashRange` (the default) or `Unrouted`. An `Unrouted` partition ignores `HashBoundary`.
+- `TargetRoutingMode`: `HashRange` (the default) or `Unrouted`. An `Unrouted` partition takes no part in key-based routing, so it ignores `HashBoundary`.
 
-A split has two phases:
+A split runs in three steps:
 
-1. **Phase 1.** The coordinator shrinks the source range so that it ends below the boundary. It creates the new partition for the hash values from the boundary to the end of the old source range. It marks both partitions as `Splitting`, and replicates the new map through the system partition.
+1. **Phase 1.** The coordinator shrinks the source range so that it ends below the boundary, and increments the source partition's generation, so a write that carries the old generation is rejected. See [Generation Fence And PartitionMoved](../guides/elastic-partitions.md#generation-fence-and-partitionmoved). It creates the new partition for the hash values from the boundary to the end of the old source range. It marks both partitions as `Splitting`, and replicates the new map through the system partition.
 2. **State transfer.** If an `IRaftStateMachineTransfer` is registered, the coordinator exports the moved range from the source partition and imports it into the new partition. It then replicates a checkpoint into the new partition, so all its replicas converge on the imported state. This step is an optimization. If it fails, the split continues without it.
 3. **Phase 2.** The coordinator marks both partitions as `Active`. `SplitPartitionAsync` always starts Phase 2 automatically after Phase 1.
 
@@ -56,7 +58,7 @@ sequenceDiagram
     participant N as New partition
 
     C->>SC: SplitPartitionAsync(source)
-    Note over SC: Phase 1: shrink source range, add new range, both Splitting
+    Note over SC: Phase 1: shrink source range, raise its generation, add new range, both Splitting
     SC->>P0: replicate new map
     P0-->>SC: committed
     SC->>N: start partitions from the map
@@ -88,6 +90,6 @@ Each node starts or updates its local partitions from the replicated map.
 
 ## Current Scope
 
-A split changes the routing map and starts the new partition. It moves application state only if every node registers an `IRaftStateMachineTransfer`. Without a transfer, your application must move the state of the moved range itself. See [State Transfer During A Split](../guides/elastic-partitions.md#state-transfer-during-a-split).
+A split changes the routing map and starts the new partition. A registered `IRaftStateMachineTransfer` exports and imports the moved range once, on the coordinator node. A failed transfer does not fail the split, `RaftPartitionLifecycleResult.StateTransfer` reports the outcome, and the other replicas of the new partition do not receive that data. Your application must get the state of the moved range to those replicas. See [State Transfer During A Split](../guides/elastic-partitions.md#state-transfer-during-a-split).
 
 If your state machine keeps derived indexes or external projections, design them so you can rebuild or move them when the range map changes.

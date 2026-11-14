@@ -9,12 +9,12 @@ Kommander gives runtime diagnostics through two channels:
 - metrics from the `Kommander` .NET `Meter`
 - structured logs from the Raft runtime.
 
-Together, the two channels answer practical questions:
+Together, the two channels show:
 
-- Why is a proposal slow?
-- Is a partition overloaded?
-- Does the scheduler keep its fairness under load?
-- Does leadership churn cause stale completions or elections?
+- why a proposal is slow
+- whether a partition is overloaded
+- whether the scheduler stays fair under load
+- whether leadership churn causes stale completions or elections.
 
 ## Meter Name
 
@@ -100,6 +100,7 @@ Counters:
 
 - `raft.wal.batches_total`
 - `raft.wal.operations_total`
+- `raft.wal.backpressure_rejections_total`: WAL writes refused because a queue was full. A refused proposal reaches its caller as `ProposalQueueFull`, so use this counter to see WAL saturation across the node.
 - `raft.wal.engine_reopens_total`
 - `raft.leader.wal_stall_step_downs_total`
 - `raft.wal.compaction_passes_total`
@@ -129,7 +130,7 @@ Observable gauge:
 - `raft.wal.block_cache_pinned_usage`
 - `raft.wal.oldest_pending_write_age_ms`, with the tag `partition_id`
 
-`raft.wal.queue_depth` reports the pending or in-flight WAL operations for each partition. A constant rise with flat replicated-log throughput shows WAL saturation or fsync saturation. An fsync is a durable flush to disk. `IRaft.GetPartitionWalQueueDepth` gives the same advisory value.
+`raft.wal.queue_depth` reports the pending or in-flight WAL operations for each partition. A sustained rise with flat replicated-log throughput shows WAL saturation or fsync saturation. An fsync is a durable flush to disk. `IRaft.GetPartitionWalQueueDepth` gives the same advisory value.
 
 `raft.wal.oldest_pending_write_age_ms` reports the oldest WAL operation accepted for a partition but not yet completed by storage. A rising value is the direct durable-write stall signal. `raft.wal.write_duration_ms` records completed group-write duration, so it shows the tail of writes that eventually return.
 
@@ -146,7 +147,7 @@ These signals validate the fairness of the scheduler and the efficiency of the b
 - Large batches together with a rise in latency can mean that the system absorbs bursts. The system then pays for them in the delay of each flush.
 - A rise in `raft.wal.operations_total` that is faster than the rise in `raft.wal.batches_total` usually means that the batches reduce the storage calls.
 
-For WAL durability tuning, `FairWalScheduler` also keeps internal counters such as `TotalBatchesWritten`, `TotalSyncBatchesWritten`, and `TotalPartitionsBatched`. Use them for two checks. The first check shows if `WalSingleFsyncCommit` reduces true sync batches. The second check shows if `WalGroupCommitLingerMs` increases the partitions in each group write.
+For WAL durability tuning, `FairWalScheduler` also keeps counters such as `TotalBatchesWritten`, `TotalSyncBatchesWritten`, and `TotalPartitionsBatched`. They are not meter instruments. [WAL Diagnostics](../operations/wal-diagnostics.md#wal-batch-metrics) shows how to read them. Use them for two checks. The first check shows if `WalSingleFsyncCommit` reduces true sync batches. The second check shows if `WalGroupCommitLingerMs` increases the partitions in each group write.
 
 Compaction metrics tell you why the WAL shrinks or does not shrink:
 
@@ -156,7 +157,7 @@ Compaction metrics tell you why the WAL shrinks or does not shrink:
 - `outcome=effective` means that the pass reached the WAL adapter.
 - `outcome=failed` means that the pass failed.
 - `raft.wal.durability_floor_lag` records the gap between the application durability floor and the last checkpoint. It applies only with a configured `ApplicationDurabilityProvider`.
-- `raft.wal.compaction_blocked_by_durability_floor_total` increments when the application durability floor keeps entries that are otherwise removable.
+- `raft.wal.compaction_blocked_by_durability_floor_total` increments for a compaction pass that removed nothing, because every remaining removable entry sits above the application durability floor. A sustained rate points to a stalled application flusher.
 - `raft.wal.compaction_live_replica_hold_entries` records entries retained below a checkpoint for a live, acking follower that still needs ordinary backfill.
 - `raft.wal.compaction_live_replica_budget_entries` records the effective count-and-time retention budget used by that pass. Compare it with the held entries to see whether the fixed count, recent write rate, or configured cap is governing retention.
 - `raft.wal.restore_narrowed_by_soft_floor_total` counts restores that could replay from the application's durability floor instead of the older hard checkpoint.
@@ -164,20 +165,23 @@ Compaction metrics tell you why the WAL shrinks or does not shrink:
 
 Storage can continue to grow with compaction configured. These metrics then separate three causes: no checkpoint was written, the application durability floor keeps the tail on purpose, or the compaction failed.
 
-For `RocksDbWAL`, the storage-engine gauges show write stalls and physical reclamation:
+For `RocksDbWAL`, the storage-engine gauges in the list above show write stalls, physical reclamation, and native memory. [WAL Diagnostics](../operations/wal-diagnostics.md#rocksdb-wal-health-gauges) explains each one.
 
-- `raft.wal.delayed_write_rate` is the current RocksDB throttled write rate in bytes per second. Nonzero means the storage engine is slowing the Raft write path.
-- `raft.wal.write_stalled` is `1` while RocksDB has stopped writes.
-- `raft.wal.shard_live_sst_bytes` is live SST bytes across the Raft-log shard column families.
-- `raft.wal.shard_l0_files` is the L0 file count across Raft-log shards. Growth toward the slowdown or stop trigger is a storage pressure signal.
-- `raft.wal.shard_l6_files` is the bottom-level file count across Raft-log shards.
-- `raft.wal.alive_log_bytes` is live RocksDB `.log` file bytes for the Raft WAL engine. Growth here affects restart replay even when SST reclamation looks healthy.
-- `raft.wal.table_readers_memory` is native memory held by open RocksDB table readers, including index and filter blocks. Without shared resources this can grow with live SST bytes outside a configured cache budget.
-- `raft.wal.memtable_memory` is native memtable memory across the WAL engine's column families. A shared write-buffer manager bounds this value.
-- `raft.wal.block_cache_usage` is the block-cache occupancy backing the WAL engine. With `RocksDbSharedResources`, this reports the whole shared cache, not only Kommander's share.
-- `raft.wal.block_cache_pinned_usage` is block-cache memory that cannot be evicted, such as blocks held by iterators or pinned index/filter blocks.
+## Storage Integrity
 
-Use these with `RocksDbWalTuning` and shared-memory sizing. A too-small shared write-buffer budget can force early flushes, increasing write amplification without changing consensus safety. A high `table_readers_memory` value without shared resources usually means index/filter blocks are outside your intended memory budget; a high pinned-cache value means the cache may be unable to evict enough data even when the nominal cache size looks large.
+These metrics report storage damage or a lost guarantee. Unlike the signals above, they are not for tuning. Treat any increment as a reason for an operator to look.
+
+| Metric | Tags | What happened | What to do |
+| --- | --- | --- | --- |
+| `raft.storage.lost_acknowledged_entries_total` | `partition_id`, `outcome` | A restore found that the node may have lost entries it had acknowledged as durable. `outcome=quarantined` means that the partition neither votes nor campaigns until a leader repairs it. `outcome=accepted` means that `LostAcknowledgedEntriesPolicy = AcceptAndLog` accepted the loss. | Check the disk. With a replication factor above one, the repair is automatic. A single-voter partition stays leaderless until you restore the data or set `AcceptAndLog`. |
+| `raft.storage.quarantine_transitions_total` | `partition_id`, `state`, `direction` | A partition entered or left a storage quarantine. | Entered minus exited, per partition and state, is the number still quarantined. A partition that never exits has not been repaired. |
+| `raft.storage.application_floor_below_compaction_total` | `partition_id` | The `ApplicationDurabilityProvider` floor sits below the compaction floor, so the entries that the application needs are gone. Kommander refuses replay, holds applies, and asks the leader for a whole-partition snapshot. | Make sure that a transfer hook is registered, because only a snapshot can repair this. Then find out why the floor fell behind. |
+| `raft.wal.engine_fail_stops_total` | None | The storage engine hit a `Corruption` status, at open or while running, and refuses every write. | Move the damaged directory aside and let the node rebuild from its peers. |
+| `raft.wal.lost_synced_writes_total` | None | An open found that the sync ledger is ahead of the replayed log. A log file was truncated or lost after its fsync. Every partition on that engine is quarantined until a leader reconciles it. | Check the disk and what touched the data directory. |
+
+`LostAcknowledgedEntriesPolicy` is a safety option. With `AcceptAndLog`, a partition that lost acknowledged entries votes and leads from the shorter log, so a candidate that never had a committed entry can overwrite it. Keep the default, `Quarantine`, unless a single-voter partition leaves you no other way out.
+
+For a readiness probe, call `IRaft.GetPartitionStorageHealth(partitionId)`. It returns `null` when the node does not host the partition. Report the node as not ready for any `State` other than `Healthy` or `Restoring`. The `Reason` field names the evidence.
 
 ## Consensus Invariant Checks
 
@@ -205,6 +209,7 @@ Counter:
 - `raft.snapshot.receive_sessions_superseded_total`
 - `raft.snapshot.receive_sessions_spilled_total`
 - `raft.snapshot.receive_sessions_refused_installing_total`
+- `raft.snapshot.install_waits_past_step_timeout_total`
 
 Histogram:
 
@@ -217,7 +222,7 @@ Observable gauge:
 - `raft.snapshot.receive_in_memory_bytes`
 - `raft.snapshot.install_peak_heap_bytes`
 
-The backfill counters are tagged by `partition_id`. `raft.snapshot.transfer_failures_total` is tagged by `partition_id` and failure `cause`. A constant snapshot failure rate usually means that a follower is below the compaction floor and the snapshot install cannot complete.
+The backfill counters are tagged by `partition_id`. `raft.snapshot.transfer_failures_total` is tagged by `partition_id` and failure `cause`. A sustained snapshot failure rate usually means that a follower is below the compaction floor and the snapshot install cannot complete.
 
 `raft.backfill.no_progress_pauses_total` increments when the leader skips a backfill batch because the follower has been acknowledging batches without advancing its commit frontier. This protects the WAL read path from a network-speed duplicate repair loop.
 
@@ -235,7 +240,9 @@ The backfill counters are tagged by `partition_id`. `raft.snapshot.transfer_fail
 
 The receive-session counters are tagged by `partition_id`. A rise in `receive_sessions_spilled_total` is expected when the resident staging budget is smaller than incoming snapshots. Repeated superseded sessions indicate retries or leader changes. Repeated refusals while installing mean another transfer is arriving before the current partition install finishes.
 
-The receive gauges separate total staged data, bytes held by queued or running installs, and the resident subset. With `SnapshotStagingDirectory` configured, `receive_in_memory_bytes` should stay near the configured resident budget even when total staged bytes are much larger. `snapshot.install_peak_heap_bytes` helps size the application's importer because its working set exists on top of staged data.
+`raft.snapshot.install_waits_past_step_timeout_total` counts the step-timeout periods that a sender spent waiting for a follower install whose read progress did not move.
+
+The receive gauges separate total staged data, bytes held by queued or running installs, and the resident subset. With `SnapshotStagingDirectory` configured, `receive_in_memory_bytes` should stay near the configured resident budget even when total staged bytes are much larger. `raft.snapshot.install_peak_heap_bytes` helps size the application's importer because its working set exists on top of staged data. It is a high-water mark, so it does not fall after an install.
 
 `raft.snapshot.install_duration_ms` is tagged by `partition_id` and install `outcome`. It includes the wait for the partition executor as well as the import and durable boundary work.
 
@@ -265,7 +272,22 @@ This counter counts the WAL completions that the runtime discarded because they 
 - wrong term
 - mismatched operation id.
 
-A constant rise usually points to leadership churn, delayed completions, or retries that arrive after the partition moved on.
+A sustained rise usually points to leadership churn, delayed completions, or retries that arrive after the partition moved on.
+
+## Read Scheduler
+
+`FairReadScheduler` runs storage reads. These metrics show its queueing and its back-pressure. Each one has a `scheduler` tag that names the instance.
+
+| Metric | Type | Meaning |
+| --- | --- | --- |
+| `raft.read_scheduler.operations_total` | Counter | Read operations completed, also tagged by `path` (`inline` or `worker`). |
+| `raft.read_scheduler.wakeups_total` | Counter | Parked workers that were woken. |
+| `raft.read_scheduler.empty_wakeups_total` | Counter | Worker wake-ups that found no work. |
+| `raft.read_scheduler.handoff_latency_us` | Histogram | Time from enqueue to the start of the operation, also tagged by `path`. |
+| `raft.read_scheduler.run_duration_us` | Histogram | Duration of one operation or one coalesced batch, also tagged by `path`. |
+| `raft.read_scheduler.batch_size` | Histogram | Operations coalesced into one batch call. |
+| `raft.read_scheduler.backpressure_rejections_total` | Counter | Read admissions that per-partition back-pressure refused. |
+| `raft.read_scheduler.queue_depth_high_water` | Observable gauge | The highest depth that any one partition reached since the scheduler was built. It does not fall. |
 
 ## Elections And Heartbeats
 
@@ -329,22 +351,17 @@ Observable gauges:
 - `raft.balancer.load_imbalance`
 - `raft.balancer.slow_nodes`
 
-Planned moves, then successful moves, then a fall in the imbalance gauges show normal convergence. Frequent timeouts have two usual causes. Nodes reject the suggestions, or `SuggestionTimeout` is too short for the transfer and the gossip propagation. Frequent skipped passes mean that the system-partition leader has no fresh report from a minimum of one live voter.
+Planned moves, then successful moves, then a fall in the imbalance gauges show normal convergence. Frequent timeouts have two usual causes. Nodes reject the suggestions, or `SuggestionTimeout` is too short for the transfer and for the new report to reach the controller. Frequent skipped passes mean that the system-partition leader has no fresh report from a minimum of one live voter.
 
 `raft.balancer.slow_nodes` is meaningful on the system-partition leader when `EnableSlowNodeAvoidance` is enabled. A nonzero value means leadership is being drained away from nodes with unusually high WAL commit wait.
 
-The imbalance gauges have a meaning on the process that hosts the system-partition leader. See [Automatic Leader Balancing](../operations/leader-balancing.md) for the full operational model.
+The imbalance gauges have a meaning on the process that hosts the system-partition leader. Use them for the trend only, because the planner decides with different formulas. See [Automatic Leader Balancing](../operations/leader-balancing.md) for the full operational model.
 
 ## What The Logs Add
 
 Metrics tell you that something is slow. Logs tell you which request or which partition was slow.
 
-Two configuration thresholds stay especially useful:
-
-- `SlowRaftStateMachineLog`
-- `SlowRaftWALMachineLog`
-
-The state machine still runs behind the serial partition executor after the removal of the actor runtime. `RaftPartitionExecutor` emits the slow-dispatch logs. Therefore, the old idea of a slow Raft state machine is still useful, although the implementation is no longer actor-based.
+`SlowRaftStateMachineLog` sets the threshold for the slow-dispatch logs that `RaftPartitionExecutor` emits. `SlowRaftWALMachineLog` currently has no effect, because no code reads it.
 
 Typical useful log patterns are:
 

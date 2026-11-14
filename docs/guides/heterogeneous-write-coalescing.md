@@ -2,8 +2,6 @@
 
 Use `ReplicateEntries` when one request in your service produces several records of different kinds for the same partition. You write them all with one call. Kommander can put the entries into fewer proposals and fewer replication round trips than separate `ReplicateLogs` calls. You still get one result for each entry. You do not need to configure anything.
 
-`ReplicateEntries` lets an application send a batch of entries with different types to one partition in one call.
-
 Use it when your service makes several independent records at one time. Examples are:
 
 - key/value updates
@@ -14,7 +12,7 @@ Use it when your service makes several independent records at one time. Examples
 
 `ReplicateLogs` is still the correct API when every payload has the same log type and the same commit behavior. `ReplicateEntries` is for a mixed batch. Each entry in that batch needs its own type, its own result, and its own generation fence. A generation fence protects a partition from a write with an old generation number.
 
-## Why To Use It
+## Compared With ReplicateLogs
 
 With `ReplicateLogs`, one call has one partition, one log type, one `autoCommit` value, one generation fence, and one result for the proposal.
 
@@ -44,9 +42,12 @@ public readonly record struct RaftProposalEntry(
     string Type,
     byte[] Data,
     bool AutoCommit = true,
-    long ExpectedGeneration = 0
+    long ExpectedGeneration = 0,
+    long ExpectedTerm = 0
 );
 ```
+
+`ExpectedTerm` names the term in which the caller saw this node lead. Zero turns the check off. A mismatch applies to the whole batch. See [Rejections](#rejections).
 
 The batch has one target partition. Inside that batch, the shape is:
 
@@ -182,6 +183,11 @@ The generation behavior is:
 
 The fence can reject every entry. Kommander then appends nothing. The overall result reports `PartitionMoved`.
 
+Kommander reads the generation once, when it classifies the batch. What happens if a split or a merge lands after that depends on the batch:
+
+- **A batch with some `ExpectedGeneration = 0` entries, like the example above:** the fence is best effort. The admitted entries can still be written after the partition moved.
+- **A batch where every admitted entry has a generation above zero:** Kommander checks the generation again when it admits the proposal, and that check fences the whole admitted group.
+
 ```mermaid
 flowchart TD
   entry["Each RaftProposalEntry"] --> zero{"ExpectedGeneration = 0?"}
@@ -191,7 +197,7 @@ flowchart TD
   match -- no --> moved["Slot is PartitionMoved, LogIndex = -1"]
   admit --> any{"Any entry admitted?"}
   moved --> any
-  any -- yes --> append["Append the admitted entries, overall Success"]
+  any -- yes --> append["Propose the admitted entries"]
   any -- no --> none["Append nothing, overall PartitionMoved"]
 ```
 
@@ -224,24 +230,30 @@ The status of each entry is:
 | `Success` | Kommander appended and committed the auto-commit entry. | The assigned log index | `HLCTimestamp.Zero` |
 | `Pending` | Kommander appended the manual entry. The entry waits for `CommitLogs` or `RollbackLogs`. | The assigned log index | The shared manual ticket |
 | `PartitionMoved` | The fence rejected the entry. Kommander did not append it. | `-1` | `HLCTimestamp.Zero` |
-| Other status | Kommander did not append the entry, because the batch or the proposal failed. | `-1` | `HLCTimestamp.Zero` |
+| Other status | The batch or the proposal failed. The entry's outcome can be unknown, see below. | `-1` | `HLCTimestamp.Zero` |
 
 The overall result is:
 
-- `Success = true` means that Kommander admitted and appended a minimum of one entry.
+- `Success = true` means that Kommander admitted a minimum of one entry, and that every admitted entry is `Success` or `Pending`.
 - An individual entry can still be `PartitionMoved`.
-- `Success = false` means a rejection of the batch, a leadership failure, or a fence that rejected all the entries.
+- `Success = false` means a rejection of the batch, a leadership failure, a failed proposal, or a fence that rejected all the entries.
 
-Always examine `Entries` when you use a fence for each entry.
+Always examine `Entries` when `Success` is `false` or when you use a fence for each entry.
+
+:::warning A failed batch can still have written entries
+Two failures need care before a retry:
+
+- **The manual group fails after the auto group committed.** The auto entries keep `Status = Success` and their `LogIndex`, while the overall `Success` is `false`. A retry of the whole batch writes those auto entries twice. Retry only the entries that did not succeed.
+- **The wait for a quorum fails.** Kommander already proposed the entries, but they report the failure status and `LogIndex = -1`. They can still commit later. Make your entries safe to apply twice, or check for them before a retry.
+:::
 
 ## Rejections
 
-Kommander rejects the whole batch before it appends anything when the shape is invalid.
+Kommander refuses the whole batch before it appends anything in these cases:
 
-Examples are:
-
-- An auto-commit entry comes after a manual entry.
-- The batch uses the reserved `_RaftSystem` log type on partition `0`.
+- An auto-commit entry comes after a manual entry. The result has `Status = Errored` in the batch and in every entry.
+- `ExpectedTerm` is not the current term of this partition, or two entries name different non-zero terms. The result has `Status = TermMismatch` in the batch and in every entry.
+- The batch uses the reserved `_RaftSystem` log type on partition `0`. This case throws `RaftException` and returns no result.
 
 A batch can have some fenced entries and some admitted entries. That case is not a rejection of the whole batch. Each fenced entry keeps its result slot with `PartitionMoved`.
 

@@ -12,7 +12,7 @@ The Getting Started example is minimal. SimpleDB adds the application concerns a
 - separate public REST endpoints and internal gRPC endpoints
 - a clean shutdown of the cluster.
 
-The result is small on purpose. It is not a production database. Its value is the boundary that it shows. Kommander ends at that boundary, and the application design starts.
+SimpleDB is not a production database. It shows where Kommander stops and where your application design starts.
 
 ## What You Will Build
 
@@ -59,8 +59,8 @@ The project refers to Kommander and to the SQLite provider:
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="Kommander" Version="0.17.1" />
-  <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.9" />
+  <PackageReference Include="Kommander" Version="1.6.5" />
+  <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.12" />
 </ItemGroup>
 ```
 
@@ -72,11 +72,11 @@ SimpleDB keeps two different forms of durable state.
 
 ### Kommander WAL
 
-Each node creates a `SqliteWAL` in its `raft` directory. The WAL is the write-ahead log. It stores the Raft proposals, the terms, the commit state, and the checkpoints. Kommander uses it to recover the replicated log and the consensus state.
+Each node creates a `SqliteWAL` in its `raft` directory. The WAL is the write-ahead log. It stores the Raft proposals, the terms, the commit state, and the checkpoints. Kommander uses it to recover the replicated log and the consensus state. The sample keeps the `SqliteWAL` default, `syncWrites: true`, so a write reaches the disk before Kommander counts it as durable.
 
 ### Application Database
 
-`KeyValueStore` owns a separate `values.db` file. That file contains the latest value of every key:
+`KeyValueStore` owns a separate `values.db` file, opened with `PRAGMA synchronous=FULL`. That file contains the latest value of every key:
 
 ```sql
 CREATE TABLE IF NOT EXISTS key_values (
@@ -125,7 +125,7 @@ RaftConfiguration configuration = new()
 };
 ```
 
-The short election values and the disabled quiescence are development choices. They are not general production recommendations. Production timings must include the network latency, the storage stalls, the scheduler pressure, and the SWIM timings. SWIM is the failure detector of Kommander.
+This excerpt omits `HttpScheme` and a few timer settings. See `src/SimpleDb/Program.cs` for the full list. The short election values and the disabled quiescence are development choices. They are not general production recommendations. Production timings must include the network latency, the storage stalls, the scheduler pressure, and the SWIM timings. SWIM is the failure detector of Kommander.
 
 Construct `RaftManager` with static discovery, the SQLite WAL storage, the gRPC communication, and a hybrid logical clock:
 
@@ -220,7 +220,9 @@ private Task<bool> Apply(int partitionId, RaftLog log)
 }
 ```
 
-This gives one state transition for a restored command and for a newly replicated command. A return value of `false` tells Kommander that the application could not apply the entry.
+This gives one state transition for a restored command and for a newly replicated command.
+
+A return value of `false` does not pause the partition. Kommander raises `OnReplicationError` and moves past the entry without a retry, so this node's view stays without that command. SimpleDB does not handle this event. A production state machine must subscribe to `OnReplicationError` and repair the node, for example with [`RequestReseedAsync`](./log-backfill-and-catch-up.md#application-requested-reseed).
 
 Keep the callbacks deterministic and sufficiently fast. Slow database work or network work delays the partition executor. Use a separate idempotent worker for an external side effect such as an email, a payment, or a webhook. That worker must run after the system records the committed decision.
 
@@ -352,13 +354,25 @@ return value is null
     : Results.Ok(new { key, value, partition });
 ```
 
-This is a practical read through the leader. It is not a formal Raft read barrier. There is also a small interval between the quorum commit and the explicit `store.Put` of the leader. A concurrent read in that interval can see the previous value. Your application can need strict linearizable reads. Design and test an explicit read protocol for that requirement. Leader routing alone does not give it.
+This is a practical read through the leader, but it is not linearizable. A linearizable read returns the latest committed value, as if the cluster held one copy of the data. SimpleDB has two gaps:
+
+- `AmILeaderQuick` reports what the node believes. A leader cut off from the other nodes can still believe that it leads, and it serves an old value until it steps down.
+- There is a small interval between the quorum commit and the explicit `store.Put` of the leader. A concurrent read in that interval can see the previous value.
+
+Kommander closes the first gap. Call `ConfirmLeadershipAsync` before the read. It confirms leadership with a quorum of replicas and waits for the local node to apply what is committed:
+
+```csharp
+if (!await raft.ConfirmLeadershipAsync(partition, cancellationToken))
+    return Results.Json(new { error = "Leadership is not confirmed." }, statusCode: 503);
+```
+
+The second gap belongs to the application. Kommander does not see the leader's `store.Put`, because that call runs in your code after `ReplicateLogs` returns. The sample does not close either gap.
 
 ## Consistent Results From Any Entry Point
 
 A client can start a request at any SimpleDB REST endpoint. The contacted node calculates the partition of the key. It then serves the request as the leader of that partition, or it redirects the client to the current leader.
 
-The client must follow the `307` redirect. It then never reads from an arbitrary follower on purpose. Therefore, all entry points converge on the same committed view of that key. The leader owns that view. During an election or a loss of quorum, the service returns `503`. It does not serve a follower value that can be stale.
+The client must follow the `307` redirect. It then never reads from an arbitrary follower on purpose. Therefore, all entry points converge on the node that believes it leads that key. A node that finds no leader within three seconds returns `503`. A node that still believes it leads answers from its local view, so an isolated old leader can return `200` with a stale value until it steps down. See [Serve A GET](#serve-a-get).
 
 <ArchDiagram
   group="Partition that owns the key"
@@ -374,9 +388,7 @@ The client must follow the `307` redirect. It then never reads from an arbitrary
   title="A GET sent to node 1, node 2, or node 3 reaches the current leader of the key's partition, which serves the committed local view from its values.db."
 />
 
-This choice about consistency is important. A simple eventual replicator can accept writes on several nodes independently. It then reconciles them later. During that interval, two endpoints can return different answers. The application must then define the conflict resolution. Kommander makes the opposite tradeoff. A partition accepts ordered writes through one leader. It commits through quorum before it returns success. The cluster can fail to identify or support an authoritative leader. It then fails the request. It does not return a knowingly divergent answer.
-
-That behavior does not remove the caveat about the read barrier above. The example shows one committed order and prevents follower reads. An application that needs strict linearizability must close the apply window of the leader. It must also implement an explicit Raft read protocol.
+This choice about consistency is important. A simple eventual replicator can accept writes on several nodes independently. It then reconciles them later. During that interval, two endpoints can return different answers. The application must then define the conflict resolution. Kommander makes the opposite tradeoff. A partition accepts ordered writes through one leader. It commits through quorum before it returns success. Without a quorum, a write fails instead of creating a divergent history. Reads get the same protection only through `ConfirmLeadershipAsync`.
 
 ## Run The Three-Node Cluster
 
@@ -457,7 +469,7 @@ Restart a stopped node with the same id, the same ports, and the same data direc
 
 ### Lose The Quorum
 
-Stop two nodes. The remaining process cannot commit a new write safely. It must return a replication failure or a leader-unavailable response. A read from its local SQLite file can contain old data. The leader routing of the example prevents the presentation of that node as an authoritative leader.
+Stop two nodes. The remaining process cannot commit a new write safely, so a `PUT` returns a replication failure or a leader-unavailable response. A `GET` depends on what the node believes. While it still believes that it leads the partition, it answers `200` from its local SQLite file, and that value can be old. After it steps down, leader routing returns `503` while no leader exists. `ConfirmLeadershipAsync` makes the `GET` fail during the first window too.
 
 ## Recovery Boundaries
 

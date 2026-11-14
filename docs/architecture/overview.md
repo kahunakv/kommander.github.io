@@ -36,12 +36,11 @@ flowchart TB
         N3S ~~~ N3A ~~~ N3B ~~~ N3C ~~~ N3W
     end
     N1 <--> N2 <--> N3
-    classDef leader fill:#008f63,color:#ffffff,stroke:#04241b
 ```
 
 Large partition counts are handled with a shared executor pool and hot-set leader checks, so idle partitions do not each require a dedicated thread or high-frequency timer work. See [Partition Scaling](../operations/partition-scaling.md).
 
-By default, every user partition is replicated to every committed voter. When `ReplicationFactor` is set, each user partition can instead record a smaller replica set in the committed partition map. Quorum, elections, and leadership are then scoped to that partition's voter replicas. See [Replica Placement](../guides/replica-placement.md).
+By default, every user partition is replicated to every committed voter. When `ReplicationFactor` is set, each user partition can instead record a smaller replica set in the committed partition map. Quorum (the majority of voters that must store an entry before it commits), elections, and leadership are then scoped to that partition's voter replicas. See [Replica Placement](../guides/replica-placement.md).
 
 ## Main Components
 
@@ -52,10 +51,13 @@ By default, every user partition is replicated to every committed voter. When `R
 | `RaftPartitionExecutor` | Serial owner for one partition's operations. Client proposals, transport messages, timers, and WAL completions are processed one at a time. |
 | `RaftPartitionStateMachine` | The Raft protocol logic: elections, replication, commit, rollback, backfill, and follower append handling. |
 | `RaftSystemCoordinator` | Owns system partition behavior, including partition maps, dynamic membership, splits, merges, and system configuration. |
-| `IWAL` | Durable log adapter. Kommander ships RocksDB, SQLite, and in-memory implementations. The external `Solarium.Kommander` project supplies `SolariumWAL`. |
+| `RaftWriteAhead` | Facade over `IWAL` for recovery, propose, commit, rollback, follower append, checkpoint, and compaction work. |
+| `IWAL` | Write-ahead log (WAL) adapter that stores the Raft log. Kommander ships RocksDB, SQLite, and in-memory implementations. The external `SolariumDb.Kommander` package supplies `SolariumWAL`. Durability depends on the adapter and its sync setting: `InMemoryWAL` does no fsync, and a durable adapter with `syncWrites: false` can lose acknowledged writes in a crash. |
 | `ICommunication` | Node-to-node transport. Kommander ships gRPC, REST, and in-memory transports. |
 | `IDiscovery` | Bootstrap/contact discovery. With dynamic membership, discovery is not the authority for who can vote. |
-| `ReadScheduler` / `WalScheduler` | Fair schedulers that move blocking WAL reads and writes away from the partition execution path. |
+| `FairReadScheduler` / `FairWalScheduler` | Fair schedulers that move blocking WAL reads and writes away from the partition execution path. |
+| `RaftTimerService` | Periodically injects leadership, heartbeat, discovery, and maintenance work. |
+| `RaftTransportDispatcher` | Sends outbound protocol messages without mutating partition state directly. |
 
 ```mermaid
 flowchart LR
@@ -64,7 +66,7 @@ flowchart LR
     P1 --> EX[RaftPartitionExecutor]
     EX --> SM[RaftPartitionStateMachine]
     RM --> SYS[RaftSystemCoordinator]
-    SM --> SCH[ReadScheduler / WalScheduler]
+    SM --> SCH[FairReadScheduler / FairWalScheduler]
     SCH --> WAL[(IWAL)]
     SM <--> COM[ICommunication]
     COM <--> Peers([Peer nodes])
@@ -76,14 +78,13 @@ flowchart LR
 
 When a node starts:
 
-1. the application constructs a `RaftManager`
-2. `JoinCluster` starts discovery, transport, schedulers, and partitions
+1. the application constructs a `RaftManager`; its timers start, but they skip their work until the node joins
+2. `JoinCluster` registers the node through discovery or contacts seeds, starts the schedulers and the system partition, and user partitions start from the committed partition map
 3. each partition restores its WAL
 4. committed entries are replayed through `OnLogRestored`
-5. timers begin
-6. leaders are elected per partition.
+5. leaders are elected per partition.
 
-When dynamic membership is used, a new node joins as a learner first. It catches up before it is promoted to voter, so the existing quorum is not weakened during catch-up.
+When dynamic membership is used, a new node joins as a learner first. A learner receives the log but does not vote. It catches up before it is promoted to voter, so the existing quorum is not weakened during catch-up.
 
 If a node was evicted while it was restarting or partitioned, it can automatically rejoin when `EnableAutoRejoin` is enabled. The node goes through the same learner catch-up and promotion path as an ordinary join.
 
@@ -93,10 +94,12 @@ For a normal `ReplicateLogs` call:
 
 1. the application calls the leader for the target partition
 2. the leader assigns the next log index and current term
-3. the leader writes the proposed entry to its own WAL
-4. followers receive `AppendLogs` and write the entry to their WALs
-5. the leader commits after quorum acknowledgement
+3. the leader writes the proposed entry to its own WAL and, by default, sends `AppendLogs` at the same time (`FanOutBeforeLocalWrite`)
+4. followers write the entry to their WALs and acknowledge it
+5. the leader commits once its own write is done and a quorum has acknowledged
 6. committed entries are delivered to `OnReplicationReceived`.
+
+For the same path through the runtime components, read [Request Flow](../internals.md#request-flow). For the storage steps, read [Leader Write Path](../internals/wal.md#leader-write-path).
 
 ```mermaid
 sequenceDiagram
@@ -121,17 +124,17 @@ sequenceDiagram
 
 With `autoCommit: true`, the leader commits as soon as quorum is reached. With `autoCommit: false`, the caller uses the returned proposal ticket with `CommitLogs` or `RollbackLogs`.
 
-When a newly elected leader inherits prior-term entries above its local commit frontier, Kommander holds leadership unpublished until an internal promotion barrier commits and the inherited entries have been drained into the application state machine. That prevents a node from advertising itself as leader while its local projection is still behind.
+When a newly elected leader inherits prior-term entries above its local commit frontier, Kommander holds leadership unpublished until an internal promotion barrier (a no-op entry from the new term) commits and the inherited entries have been drained into the application state machine. That prevents a node from advertising itself as leader while its local projection is still behind.
 
 ## Restore Flow
 
-The WAL is the durable source of truth after a restart.
+The WAL is the source of truth after a restart, for whatever the adapter made durable. See the `IWAL` row in [Main Components](#main-components).
 
 During restore:
 
 1. Kommander reads retained logs for the partition
 2. the contiguous WAL frontier and committed frontier are reconstructed
-3. replay is widened to the application durability floor when `ApplicationDurabilityProvider` is configured
+3. the replay start moves to the application durability floor, the highest index your application reports as stored in its own durable storage, when `ApplicationDurabilityProvider` is configured
 4. proposed and rolled-back entries are ignored for application restore
 5. committed application entries are delivered through `OnLogRestored`
 6. system entries rebuild the partition map and membership state
@@ -141,7 +144,7 @@ During restore:
 flowchart TD
     A[Read retained WAL logs] --> B[Rebuild WAL and commit frontiers]
     B --> C{ApplicationDurabilityProvider set?}
-    C -->|Yes| D[Widen replay to the application durability floor]
+    C -->|Yes| D[Move the replay start to the application durability floor]
     C -->|No| E[Replay committed entries]
     D --> E
     E --> F{Entry type}
@@ -153,6 +156,8 @@ flowchart TD
 ```
 
 Your application should treat `OnLogRestored` as the path that rebuilds local state from committed history.
+
+A partition whose log holds less than the node had acknowledged does not simply resume. See [Lost Acknowledged Entries](../internals/wal.md#lost-acknowledged-entries).
 
 ## System Partition
 
@@ -171,7 +176,7 @@ Application data that belongs to normal workload partitions must use user partit
 
 The common rule is: anything that affects safety is committed through Raft. Partition ownership and cluster membership are not decided by local discovery snapshots or gossip.
 
-When a follower falls below a compaction floor, snapshot installation runs through the partition's single-writer executor and writes a durable checkpoint boundary before normal backfill resumes.
+When a follower falls below a compaction floor, the point below which the leader has removed WAL entries, snapshot installation runs through the partition's single-writer executor and writes a durable checkpoint boundary before normal backfill resumes.
 
 ## Pluggable Layers
 

@@ -8,25 +8,23 @@ Membership changes are always available. You do not enable them. A new node call
 - The learner receives the data that it is missing and catches up.
 - The leader promotes the learner to a voter after its lag stays small.
 - A node can leave gracefully. Kommander commits its removal from the roster.
-- Kommander evicts a node that stays dead. The failure detector is on by default, and all the built-in transports support it. The system-partition leader removes a `Dead` member after `DeadMemberEvictionGrace` (default 2 minutes).
+- Kommander evicts a node that stays dead. The failure detector is on by default, and all the built-in transports support it. The system-partition leader removes a `Dead` member after `DeadMemberEvictionGrace` (default 10 minutes).
 
-Read this page before you add or remove nodes in production, or when a new node stays a learner. This page gives the behavior that a user can see.
+Read this page before you add or remove nodes in production, or when a new node stays a learner.
 
-## The Core Idea
+## The Committed Roster
 
 Kommander keeps one authoritative cluster roster on the system partition, partition `0`.
 
-That roster is a committed Raft record. It is not a discovery snapshot. It is not gossip state. Gossip is the exchange of membership messages between nodes.
+The roster is a committed Raft record. Discovery results and gossip do not change it. Gossip is the exchange of membership messages between nodes.
 
-The practical results are:
+As a result:
 
 - Kommander computes the quorum from the committed roster.
 - A learner does not count toward the quorum.
 - Discovery helps a node find the contact points. It does not define the live membership.
 - Gossip can spread the roster faster. It does not decide the nodes that can vote.
 - Kommander rejects an append-log RPC or a snapshot RPC from an endpoint outside the committed roster. The one exception is an endpoint that is already the accepted leader of that term.
-
-Remember one thing above all: the membership truth comes from Raft. It does not come from discovery or gossip.
 
 ## Member Roles
 
@@ -167,12 +165,13 @@ await raft.LeaveCluster(dispose: true);
 
 `LeaveCluster` is the helper for a shutdown. Its behavior is:
 
-1. The node marks itself `Leaving`.
-2. It stops its campaigns immediately.
-3. The cluster commits `RemoveMember(self)` on partition `0`.
-4. The node shuts down.
+1. The node stops its campaigns immediately. This is a local step, separate from the committed `Leaving` role above.
+2. It tries to commit `RemoveMember(self)` on partition `0`.
+3. The node shuts down, whether or not that commit succeeded.
 
 The node can be the system-partition leader. It then removes itself under the old quorum. After that, it steps down.
+
+`LeaveCluster` does not tell you if the removal committed. When you need to know, use `RequestLeaveAsync`.
 
 For a controlled decommission, use `RequestLeaveAsync` first:
 
@@ -185,7 +184,7 @@ if (result.Left)
 
 `RequestLeaveAsync` asks the cluster to remove the local node from the committed roster. It does not stop the node. An operator or a host service can then examine the result before the end of the process.
 
-`RequestLeaveAsync` uses a drain-first decommission in one case. That case is an active replica placement with the leaving node in the committed partition map:
+`RequestLeaveAsync` uses a drain-first decommission in one case. That case needs `EnablePlacementRebalancer = true` and a committed partition map that names the leaving node. Otherwise, Kommander removes the member directly. With placement in use, you must then repair its replicas yourself. The drain does this:
 
 1. The cluster commits the member role as `Leaving`.
 2. The placement passes add replacement replicas on the nodes that stay.
@@ -224,7 +223,7 @@ The important results are:
 - `RefusedDrainInProgress`: Another member drains now. Retry after that drain ends.
 - `NotInitialized`: The local node has no committed roster to leave yet.
 - `NoLeader`: Kommander could not resolve the system-partition leader.
-- `Timeout`: The cancellation token or the deadline of the caller bounded the request.
+- `Timeout`: The cancellation token or the deadline of the caller bounded the request. The removal can still have committed, so read the roster again before you decide.
 - `DrainTimedOut`: The evacuation did not finish before `DecommissionDrainTimeout`. The role returned to `Voter`.
 - `Evicted`: SWIM evicted the node while the decommission was in progress. The replicas were not fully evacuated, so the node must not be stopped as if the decommission completed.
 
@@ -260,7 +259,7 @@ In practical terms:
 - A learner catches up from the retained committed log history first.
 - `IRaftSystemStateTransfer` can repair the application deltas on partition `0`.
 - `IRaftPartitionStateTransfer` repairs the whole state of a user partition. It is the preferred hook for the catch-up of a learner.
-- `IRaftStateMachineTransfer` moves a key range during a split or a merge. For catch-up, Kommander uses it only when `IRaftPartitionStateTransfer` is not registered.
+- `IRaftStateMachineTransfer` moves a key range during a split. For catch-up, Kommander uses it only when `IRaftPartitionStateTransfer` is not registered.
 - A heavily compacted cluster can still block a promotion when the necessary transfer hook is missing.
 - A join timeout can mean two things. The learner could not catch up from the retained WAL. The learner could not install a snapshot.
 
@@ -284,24 +283,14 @@ Set `PingInterval` to `0` or lower only when you want no failure detection. Then
 
 ## Transport Support
 
-The transport support is:
+These features work on `InMemory`, gRPC, and REST:
 
-- The roster commits and the join flow work on `InMemory`, gRPC, and REST.
-- The RPCs for a graceful leave work on `InMemory`, gRPC, and REST.
-- The cross-partition remote lag checks for a learner promotion work on `InMemory`, gRPC, and REST.
-- The snapshot installation works on `InMemory`, gRPC, and REST.
-- The direct SWIM probe and the indirect SWIM probe work on `InMemory`, gRPC, and REST.
-- The gossip anti-entropy works on `InMemory`, gRPC, and REST.
-
-For a gRPC cluster and a REST cluster today, this means:
-
-- A join works.
-- A graceful leave works through the transport RPC path.
-- A learner promotion can use remote checks of the follower lag. It does not depend on local observations only.
-- A repair below the floor can use the snapshot install RPC. This needs the relevant transfer hook.
-- The committed membership changes still replicate through Raft.
-- The SWIM failure detection works through the transport.
-- The roster convergence through gossip works through the transport. The load reports of the leader balancer also work.
+- the roster commits and the join flow
+- the RPCs for a graceful leave
+- the remote lag checks for a learner promotion, so a promotion does not depend on local observations only
+- snapshot installation, which needs the relevant transfer hook
+- the direct SWIM probe and the indirect SWIM probe
+- the gossip anti-entropy, and the load reports of the leader balancer.
 
 ## Important Status Values
 
@@ -322,7 +311,7 @@ Interpret them in this way:
 
 The eviction of a dead member is conservative on purpose.
 
-`DeadMemberEvictionGrace` defaults to `2 minutes`. A member can stay `Dead` after that grace period. The system-partition leader then makes one final direct probe before it commits `RemoveMember`. If the endpoint responds, Kommander marks it alive. It then skips the eviction in that pass.
+`DeadMemberEvictionGrace` defaults to `10 minutes`. A member can stay `Dead` after that grace period. The system-partition leader then makes one final direct probe before it commits `RemoveMember`. If the endpoint responds, Kommander marks it alive. It then skips the eviction in that pass.
 
 This prevents the eviction of a node that entered the `Dead` state for a short time during a slow restart. That node becomes reachable again before the commit of the removal.
 
@@ -360,7 +349,6 @@ See [Configuration](../reference/configuration.md) for the defaults and the oper
 
 ## Practical Advice
 
-- Use discovery to find the contact points. It is not the source of truth for the nodes that can vote.
 - Connect `OnMembershipChanged` to your logs or your metrics. Every roster change is then observable.
 - Keep `EnableQuiescence = false` if you disable SWIM with `PingInterval = 0`.
 - A learner can stay a learner. Examine the catch-up behavior and the compaction behavior first. Do not assume that the elections are broken.

@@ -11,11 +11,11 @@ An application can do these operations:
 
 Kommander never changes the layout on its own. Your application decides when to act and calls the APIs. [Partition Load Signals](./partition-load-signals.md) help you decide.
 
-This page gives the APIs for the user. It also gives the application behavior that you must plan for, such as the routing changes and the transfer of state during a split.
+This page lists the APIs, and the application behavior that you must plan for, such as the routing changes and the transfer of state during a split.
 
 Partition `0` stays reserved for the system configuration of Kommander. The elastic partition APIs apply to user partition `1` and above.
 
-Read these pages if you want a task-oriented procedure instead of the full API:
+For a step-by-step procedure, read these pages:
 
 - [Splitting A Hot Partition](./splitting-a-hot-partition.md)
 - [Merging Idle Partitions](./merging-idle-partitions.md)
@@ -87,7 +87,7 @@ RaftPartitionLifecycleResult created = await raft.CreatePartitionAsync(
 
 The important behavior is:
 
-- The leader only can make this call.
+- Only the leader of the system partition, partition `0`, can make this call. On any other node it throws `RaftException`.
 - The call is idempotent when the partition exists in the `Active` state.
 - The call rejects a `HashRange` range that overlaps another range.
 - When the cluster is at `MaxPartitions`, a new partition returns `PartitionLimitReached` without changing the map or consuming the requested id.
@@ -117,7 +117,7 @@ RaftPartitionLifecycleResult removed = await raft.RemovePartitionAsync(
 
 The important behavior is:
 
-- The leader only can make this call.
+- Only the leader of partition `0` can make this call. On any other node it throws `RaftException`.
 - The call is idempotent when the partition is already `Removed`.
 - A repeated removal call tries the WAL reclamation again. The WAL is the write-ahead log.
 - The call rejects a removal during a split or a merge.
@@ -139,10 +139,10 @@ RaftPartitionLifecycleResult split = await raft.SplitPartitionAsync(
 
 The key points are:
 
-- The leader only can make this call.
+- The caller must lead the source partition and partition `0`, because the map change replicates through partition `0`. A node that does not lead the source throws `RaftException`. A node that leads the source but not partition `0` gets `Status = NodeIsNotLeader`.
 - `targetPartitionId = 0` means the assignment of the next available id.
 - `HashBoundary = null` means a split at the midpoint.
-- The new partition inherits the routing mode, or it uses the requested mode.
+- The new partition uses `TargetRoutingMode` from the plan, which defaults to `HashRange`. It does not inherit the mode of the source.
 - A split adds a data partition, so it returns `PartitionLimitReached` when the cluster is at `MaxPartitions`.
 
 For a `HashRange` partition:
@@ -167,11 +167,11 @@ RaftPartitionLifecycleResult merged = await raft.MergePartitionsAsync(
 
 The key points are:
 
-- The caller must be the leader of both partitions.
+- The caller must lead both partitions and partition `0`. A node that does not lead both partitions throws `RaftException`. A node that leads them but not partition `0` gets `Status = NodeIsNotLeader`.
 - Both partitions must be `Active`.
 - For `HashRange`, the two partitions must be adjacent.
-- Kommander drains the source, then removes it.
-- The survivor absorbs the range of the source.
+- Kommander finishes the in-flight Raft work of the source, removes it, and deletes its WAL.
+- The survivor absorbs the range of the source, but not its application state. See [Merging Idle Partitions](./merging-idle-partitions.md#state-transfer-considerations).
 
 ## Return Type
 
@@ -183,14 +183,16 @@ public sealed class RaftPartitionLifecycleResult
     public bool Success { get; init; }
     public RaftOperationStatus Status { get; init; }
     public long Generation { get; init; }
+    public RaftStateTransferOutcome StateTransfer { get; init; }
 }
 ```
 
 In practice:
 
-- `Success` tells you if the operation completed correctly.
+- `Success` tells you that the map change committed. For a split, it does not prove that your application state moved. Read `StateTransfer`. See [State Transfer During A Split](#state-transfer-during-a-split).
 - `Status` explains the failure condition or the success condition.
 - `Generation` is the committed generation of the partition entry after the change.
+- `StateTransfer` is the outcome of the state transfer of a split. Other operations report `NotAttempted`.
 
 ## Bound The Partition Count
 
@@ -324,7 +326,7 @@ sequenceDiagram
 
 ## State Transfer During A Split
 
-Elastic partitions change the routing map. They do not move your application state. A transfer implementation moves it.
+Elastic partitions change the routing map. They do not move your application state. A registered transfer can help during a split, within the limits below.
 
 You can register one implementation:
 
@@ -337,8 +339,10 @@ The implementation uses `IRaftStateMachineTransfer`.
 With that implementation registered, the coordinator can do these steps:
 
 1. It exports a snapshot of the source range.
-2. It imports the snapshot into the target partition.
+2. It imports the snapshot on its own node, for the target partition.
 3. It replicates a checkpoint into the target partition.
+
+`ImportRange` runs once, on the coordinator node only. The checkpoint does not carry your state, so the other replicas of the target do not receive the imported data this way. Getting the data to those replicas is your application's job.
 
 ```mermaid
 sequenceDiagram
@@ -350,11 +354,23 @@ sequenceDiagram
   T-->>C: snapshot stream
   C->>T: ImportRange(targetPartitionId, snapshot)
   C->>Tgt: ReplicateCheckpoint
-  Note over C,T: an export or import failure falls back to log shipping
+  Note over C,T: a failure does not stop the split, and StateTransfer reports it
   Note over C: phase 2, source and target Active
 ```
 
-Without a registered transfer implementation, the coordinator uses the log-shipping behavior. Your application is then responsible for the move of the state before the end of phase 2.
+A missing or failed transfer does not stop the split, and Kommander ships no entries in its place. The split continues to phase 2, and `SplitPartitionAsync` runs that phase at once, so your code gets no pause to act in.
+
+Therefore, `Success` does not prove that the state moved. Read `result.StateTransfer`:
+
+| `StateTransfer` | Meaning |
+| --- | --- |
+| `NotAttempted` | No transfer is registered on the coordinator node, so nothing moved. |
+| `ExportFailed` | `ExportRange` threw, so nothing moved. |
+| `ImportFailed` | `ImportRange` threw. The import can be partial if your implementation is not atomic. |
+| `CheckpointFailed` | The import finished on the coordinator node, but the checkpoint did not commit after one retry. For example, this node may not lead the new target partition yet. |
+| `Completed` | The export, the import, and the checkpoint finished. The other replicas of the target still do not hold the imported data. |
+
+Your application must move the state itself unless the value is `Completed`, and it must get the data to the other replicas in every case.
 
 ## Interaction With Replica Placement
 
@@ -373,7 +389,7 @@ Use `GetPartitionReplicas(partitionId)` when a client must route directly to the
 
 Elastic partitions change the partition map of Kommander and the WAL ownership boundaries. Your application still owns these items:
 
-- the move of the state during a split
+- the move of the state during a split or a merge, including to the replicas that `ImportRange` does not reach
 - the choice between a direct partition id and a routed key
 - the refresh of the local caches
 - the retry after a `PartitionMoved` status
@@ -389,4 +405,4 @@ Elastic partitions change the partition map of Kommander and the WAL ownership b
 - Subscribe to `OnPartitionMapChanged` if the application caches the partition layout.
 - Use `GetPartitionReplicas` when replica placement is enabled and a client must select a host node.
 - Do not expect a split or a merge to migrate your application state automatically.
-- Do not use partition `0` for application data.
+- Avoid partition `0` for application data, unless you follow [System Partition State Snapshots](./system-partition-state-snapshots.md).

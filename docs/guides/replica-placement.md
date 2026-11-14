@@ -4,8 +4,6 @@ Use replica placement when your cluster grows beyond a few nodes. By default, ev
 
 Placement is opt-in. `ReplicationFactor = 0`, the default, keeps full replication on every voter. Full replication is simple, and it is a good fit for a small cluster. To turn placement on, set a replication factor on every node.
 
-With placement, Kommander keeps each user partition on a subset of the cluster nodes. It does not replicate every partition to every voter.
-
 The replication factor (RF) controls this behavior. For example, with `ReplicationFactor = 3`, each user partition range targets three voter replicas. A write to that range commits after a quorum of those replicas stores it. Therefore, the range uses a quorum of 2 from 3, even in a much larger cluster.
 
 Partition `0` is the system partition. It still replicates to all the nodes. Replica placement applies to user partition `1` and above.
@@ -31,16 +29,14 @@ flowchart LR
     P2 --> N3 & N4 & N5
 ```
 
-## Why It Matters
+## Cost Of Full Replication
 
-Full replication has costs in a large cluster:
+Full replication has these costs in a large cluster:
 
 - Every node stores every range.
 - Every node runs every partition executor.
 - Every partition sends Raft traffic to every voter.
 - The quorum width grows with the cluster size.
-
-Replica placement lets a large cluster keep a fixed number of copies of each range. More nodes can then spread the partitions across more machines. Each write does not wait for a larger quorum of the full cluster.
 
 ## Enable The Replication Factor
 
@@ -60,9 +56,7 @@ RaftConfiguration configuration = new()
 
 Prefer an odd replication factor. RF 3 commits with 2 from 3. It tolerates the failure of one replica. RF 4 commits with 3 from 4. It also tolerates the failure of one replica only, but it pays for one more copy.
 
-The cluster can have fewer voters than the configured RF. Kommander then uses all the available voters for that range. The safety does not change. The range behaves as full replication until the cluster has sufficient voters.
-
-Partition `0`, the system partition, always replicates fully across the committed roster. Replica placement changes the user partitions only.
+The cluster can have fewer voters than the configured RF. Kommander then uses all the available voters for that range. The safety does not change. The range behaves as full replication. With `EnablePlacementRebalancer = true`, the planner tops it up as voters join and trims it once the cluster has more voters than the RF. With the rebalancer off, it stays fully replicated even after more voters join.
 
 RF 1 is supported. A range with one committed voter can elect and commit by self-quorum even while learner or removing replicas exist beside it. Learners do not vote, cannot become leader, and do not raise the quorum size.
 
@@ -129,11 +123,13 @@ RaftPartitionLifecycleResult result =
     );
 ```
 
+Only the leader of partition `0` can make this call. On any other node it throws `RaftException`.
+
 Use `replicationFactor: 0` to clear the override. The partition then inherits `RaftConfiguration.ReplicationFactor`.
 
 A change of the target RF does not move the replicas immediately. The placement controller moves toward the new target on the later passes. This needs `EnablePlacementRebalancer` enabled. The override does not increment the partition generation, because the routing did not change yet. The generation changes when a committed placement change modifies the replica set.
 
-Therefore, you can roll an RF change out through your configuration management safely. Kommander commits the target first. The placement changes then use the same learner, voter, and removing roles as an ordinary repair.
+Kommander commits the target first. The placement changes then use the same learner, voter, and removing roles as an ordinary repair.
 
 ## Placement Rebalancer
 
@@ -172,7 +168,9 @@ When the committed voter count is less than or equal to the RF target, the new r
 
 Kommander can remove a replica that leads a partition now. It first tries a transfer of the leadership to another voter replica. It then discounts the old leader from the quorum. The transfer is a best effort, because a normal election still recovers after a failed handoff. The transfer prevents an unnecessary loss of availability during a planned removal.
 
-A planned member removal through `RequestLeaveAsync` uses a drain-first decommission. Kommander commits the member as `Leaving` first. The placement passes then move its hosted replicas to the nodes that stay. The final roster removal commits after that. A dead-member eviction is different. That member is already gone, and placement repairs the ranges afterward.
+A planned member removal through `RequestLeaveAsync` uses a drain-first decommission when `EnablePlacementRebalancer = true` and the committed partition map names the leaving node. With the rebalancer off, Kommander removes the member directly, and you must repair its replicas yourself.
+
+In a drain, Kommander commits the member as `Leaving` first. The placement passes then move its hosted replicas to the nodes that stay. The final roster removal commits after that. A dead-member eviction is different. That member is already gone, and placement repairs the ranges afterward.
 
 ```mermaid
 stateDiagram-v2

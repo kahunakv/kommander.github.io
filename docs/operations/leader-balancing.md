@@ -12,7 +12,7 @@ The optional leader balancer moves leadership across the live voting members in 
 
 The balancer is disabled by default. To use it, set `EnableLeaderBalancer = true` on every node. A small cluster with few user partitions can get no benefit, because there are too few leaderships to distribute.
 
-Leadership can move only among the voter replicas of the partition when you enable [replica placement](../guides/replica-placement.md). Placement selects the nodes that host the range. Leader balancing selects the eligible replica that leads it.
+Leadership can move only among the voter replicas of the partition when you enable [replica placement](../guides/replica-placement.md). Placement selects the nodes that host the range. But the balancer plans from the cluster roster and does not know the replica set. It can pick a target that does not host the range. The current leader then refuses that transfer, and the suggestion times out. See [Suggestions Time Out](#suggestions-time-out).
 
 ## Enable The Balancer
 
@@ -29,11 +29,13 @@ The default settings are conservative on purpose. Use them before you change the
 
 The balancer exchanges reports through membership gossip. Gossip is the exchange of membership messages between nodes. Keep `GossipFanout` above `0`. Use a transport that implements `SendGossip`. The in-memory, gRPC, and REST transports of Kommander support this path.
 
+Size gossip for the cluster. A balance pass needs a fresh report from every live voter, but nodes do not forward reports. Each node sends its own report to `GossipFanout` random peers per round, and the system-partition leader may not be one of them. With the defaults, a three-node cluster is fine: each node has two peers, and `GossipFanout` is `2`, so every round reaches every peer. In a larger cluster, the leader can miss a voter's report for several rounds, and the default `LeaderBalancerReportTtl` of `20 s` covers only four `GossipInterval` rounds of `5 s`. As the cluster grows, raise `GossipFanout` or `LeaderBalancerReportTtl`, or lower `GossipInterval`. A rising `raft.balancer.skipped_passes_total` can show that the current values are too low.
+
 ## How The Balancer Works
 
 Partition `0` is the system partition. It coordinates the cluster. Only its current leader runs balance passes. This gives one controller for the full cluster.
 
-Every node reports these items at regular intervals:
+Every node reports these items on each gossip round (`GossipInterval`):
 
 - the partitions that it leads now
 - the recent leader-side operations per second in the replicated log of each led partition
@@ -63,7 +65,7 @@ The system-partition leader does these steps at each `LeaderBalancerInterval`:
 4. It plans a limited set of useful moves.
 5. It asks the current leader of each partition to transfer leadership to the selected target.
 
-The controller sends suggestions, because only the current leader of a partition can transfer that partition safely. The recipient makes three checks before it uses the normal Raft transfer path for leadership. It confirms that it still leads the partition. It confirms that the partition is eligible. It confirms that the target is a live voter. The recipient ignores each stale or invalid suggestion.
+The controller sends suggestions, because only the current leader of a partition can transfer that partition safely. The recipient makes three checks before it uses the normal Raft transfer path for leadership. It confirms that it still leads the partition. It confirms that the partition is eligible. It confirms that the target is a live voter in the cluster roster. The recipient ignores each stale or invalid suggestion. The transfer itself refuses a target that is not a peer of the partition, which is the check that enforces replica placement.
 
 The controller does not block during a transfer. A later report confirms if the target became the leader. The controller clears each suggestion that times out. It can select that partition again after the cooldown.
 
@@ -73,8 +75,8 @@ sequenceDiagram
     participant C as Partition 0 leader
     participant L as Current partition leader
     participant T as Target voter
-    loop every LeaderBalancerReportInterval
-        N-)C: leadership and load report through gossip
+    loop every GossipInterval
+        N-)C: own report to GossipFanout random peers, which may include this leader
     end
     Note over C: every LeaderBalancerInterval
     Note over C: build view, reconcile earlier suggestions
@@ -83,8 +85,8 @@ sequenceDiagram
     else view is complete
         Note over C: plan up to MaxMovesPerPass moves
         C-)L: TransferLeadershipSuggestionRequest
-        Note over L: still leader, partition eligible, target a live voter
-        L->>T: leadership transfer
+        Note over L: still leader, partition eligible, target a live roster voter
+        L->>T: leadership transfer, if the target is a peer of the partition
         Note over T: becomes partition leader
         T-)C: next report confirms the move
     end
@@ -101,9 +103,9 @@ When `EnableSlowNodeAvoidance = true`, the controller compares each node's WAL c
 - above `SlowNodeFloorMs`
 - at least `SlowNodeMultiplier` times the median.
 
-Kommander also requires enough recent samples. A quiet node, a newly restarted node, or a node with stale observations is treated as unknown. Unknown nodes are not drained and are not excluded as transfer targets.
+Kommander also requires enough recent samples, and at least three nodes with such samples. A two-node cluster therefore never classifies a node. A quiet node, a newly restarted node, or a node with stale observations is treated as unknown for that pass. An unknown node that is not classified yet is not drained and is not excluded as a transfer target. A node that is already classified stays classified while it is unknown, as long as at least three other nodes can be judged.
 
-After `SlowNodeEnterPasses` consecutive bad passes, the node is classified as degraded. The balancer then stops choosing it as a target and starts transferring the partition leaderships it already holds to healthy voter replicas. After `SlowNodeExitPasses` consecutive clean passes, the node is released.
+After `SlowNodeEnterPasses` consecutive bad passes, the node is classified as degraded. The balancer then stops choosing it as a target and starts transferring the partition leaderships it already holds to healthy voters. After `SlowNodeExitPasses` consecutive clean passes, the node is released.
 
 ```mermaid
 stateDiagram-v2
@@ -122,17 +124,17 @@ stateDiagram-v2
     end note
 ```
 
-This is only a leadership drain. The node keeps its replicas, its vote, and its cluster membership. It can still catch up followers and serve as a follower. The goal is to remove leader-side write pressure from a node whose disk path is much slower than its peers.
+This is only a leadership drain. The node keeps its replicas, its vote, and its cluster membership. It can still catch up followers and serve as a follower. The drain removes leader-side write pressure from a node whose disk path is much slower than its peers.
 
-The classifier refuses to drain a majority of voters. If half or more of the measured voters look slow, Kommander treats that as a cluster-wide storage or load condition instead of a single-node failure.
+The classifier refuses to drain a majority of voters. If half or more of the live voters look slow, Kommander treats that as a cluster-wide storage or load condition instead of a single-node failure.
 
 ### Leader Count
 
-First, the planner moves leaderships from the nodes above the ideal count to the nodes below it. `CountDeadband` permits a small difference without unnecessary movement. The planner prefers to move a hotter partition to a cooler node when several partitions are eligible.
+First, the planner moves leaderships from the nodes above the ideal count to the nodes below it. It needs both kinds of node to plan a move. Take the total leader count divided by the live voter count. A node is over when it leads more than that value rounded up, plus `CountDeadband`, minus `1`. A node is under when it leads fewer than that value rounded down. The planner moves the hottest eligible partition from the node with the most leaders to the node with the fewest.
 
 ### Measured Load
 
-The planner compares the node load when the leader counts are already balanced. It can plan a count-neutral swap if the skew is more than `LoadImbalanceThreshold`. In a swap, a hot partition moves to the cooler node. A cold partition moves in the opposite direction. The planner uses the swap only when the swap reduces the imbalance.
+The planner compares the node load when the count stage plans no move. It can plan a count-neutral swap if the skew, `(max - min) / max` across the live voters, is more than `LoadImbalanceThreshold`. In a swap, a hot partition moves to the cooler node. A cold partition moves in the opposite direction. The planner uses the swap only when the swap reduces the imbalance.
 
 ## Safety And Churn Controls
 
@@ -140,7 +142,7 @@ A partition is eligible only in these conditions:
 
 - The partition is in the `Active` lifecycle state.
 - Its current leader was stable for a minimum of `MinLeaderStabilityMs`.
-- The target is a live voting member of the Raft group of that partition.
+- The target is a live voter in the cluster roster. The planner does not check the replica set of the partition.
 - The partition is not in `MoveCooldown`.
 - The partition has no outstanding transfer suggestion.
 - When degraded-node avoidance is enabled, the target is not classified as degraded.
@@ -154,14 +156,16 @@ The balancer changes leadership only. It does not change membership, partition o
 | Property | Default | Description |
 | --- | ---: | --- |
 | `EnableLeaderBalancer` | `false` | Enables the load reports and the automatic balance passes. Configure it in the same way on every node. |
-| `LeaderBalancerReportInterval` | `5 s` | The interval at which each node puts its local leadership report and load report into gossip. |
+| `LeaderBalancerReportInterval` | `5 s` | **Obsolete, has no effect.** No code reads this option. Reports go out on `GossipInterval`. |
+| `GossipInterval` | `5 s` | The interval between gossip rounds. Each node sends its report on each round. |
+| `GossipFanout` | `2` | The number of random peers that receive a node's gossip message on each round. Nodes do not forward reports. `0` turns gossip off, so the balancer gets no reports and skips its passes. |
 | `LeaderBalancerInterval` | `30 s` | The interval at which the system-partition leader runs a balance pass. |
-| `LeaderBalancerReportTtl` | `20 s` | The maximum report age that the global view accepts. It must be more than the report interval. |
-| `CountDeadband` | `1` | The permitted difference in leader count around the ideal count before count balancing acts. |
-| `LoadImbalanceThreshold` | `0.25` | The fractional load skew that is necessary before load balancing examines a swap. |
+| `LeaderBalancerReportTtl` | `20 s` | The maximum report age that the global view accepts. Keep it at several `GossipInterval` rounds. Kommander does not validate this. |
+| `CountDeadband` | `1` | The permitted difference in leader count above the rounded-up ideal count before count balancing acts. |
+| `LoadImbalanceThreshold` | `0.25` | The load skew, `(max - min) / max`, that is necessary before load balancing examines a swap. |
 | `MinLeaderStabilityMs` | `5000 ms` | The minimum leadership age before a partition can move. |
 | `MoveCooldown` | `60 s` | The time after a success or a timeout before the planner can select that partition again. |
-| `MaxMovesPerPass` | `4` | The maximum number of moves that one balance pass plans. |
+| `MaxMovesPerPass` | `4` | The maximum number of moves that one balance pass plans. The free `MaxConcurrentTransfers` slots also cap each pass, so the defaults allow at most `2`. |
 | `MaxConcurrentTransfers` | `2` | The maximum number of outstanding transfers across the cluster. |
 | `SuggestionTimeout` | `15 s` | The time permitted for a suggested move to appear in a fresh report. |
 | `LeaderBalancerOpsWeight` | `1.0` | The weight of the operations per second in the partition load score. |
@@ -174,7 +178,7 @@ The balancer changes leadership only. It does not change membership, partition o
 | `SlowNodeEnterPasses` | `3` | Consecutive bad passes before classification. |
 | `SlowNodeExitPasses` | `6` | Consecutive clean passes before release. |
 
-Keep `SuggestionTimeout` longer than `LeaderBalancerReportInterval` plus the expected gossip propagation time and leadership transfer time. If you do not, the controller can record a successful move as timed out before the new report arrives.
+Keep `SuggestionTimeout` longer than the leadership transfer time plus the time that the new leader's report takes to reach the controller. That report needs at least one `GossipInterval`, and more when the cluster has more peers than `GossipFanout`, because a round can miss the controller. If the timeout is too short, the controller can record a successful move as timed out before the report arrives.
 
 Increase `CountDeadband`, `LoadImbalanceThreshold`, `MoveCooldown`, or `MinLeaderStabilityMs` if leadership changes too often. Increase the move limits or decrease `LeaderBalancerInterval` only after the metrics show slow convergence.
 
@@ -188,11 +192,16 @@ Subscribe to the .NET meter with the name `Kommander`:
 | --- | --- | --- |
 | `raft.balancer.moves_total` | Counter | Suggested moves with the tag `outcome=planned`, `drain`, `succeeded`, or `timed_out`. |
 | `raft.balancer.skipped_passes_total` | Counter | Passes that the controller skipped because a fresh report from a live voter was missing. |
-| `raft.balancer.count_imbalance` | Gauge | The distance between the highest leader count and the target count. |
-| `raft.balancer.load_imbalance` | Gauge | The fractional load skew across the nodes. |
+| `raft.balancer.count_imbalance` | Gauge | The highest leader count minus the mean leader count per live voter. |
+| `raft.balancer.load_imbalance` | Gauge | The highest node load divided by the mean node load, minus `1`. |
 | `raft.balancer.slow_nodes` | Gauge | Number of nodes currently classified as degraded by the system-partition leader. |
 
 The imbalance gauges have a meaning on the process that hosts the system-partition leader. A healthy rebalance usually shows planned moves, then successful moves, while both imbalance gauges fall.
+
+Use the gauges for the trend only. Do not compare them with the thresholds, because the planner uses different formulas. For example:
+
+- Node loads of `10` and `5` give a `load_imbalance` of `0.33`, but a planner skew of `0.5`.
+- Leader counts of `4`, `2`, and `2` give a `count_imbalance` of `1.33`, but no move, because no node is below the rounded-down ideal of `2`.
 
 ## Troubleshooting
 
@@ -202,12 +211,12 @@ Check these conditions:
 
 - `EnableLeaderBalancer` is enabled on every node.
 - `GossipFanout` is more than `0`.
-- Every live voter publishes a fresh report before `LeaderBalancerReportTtl`.
-- The imbalance is more than `CountDeadband` or `LoadImbalanceThreshold`.
+- A fresh report from every live voter reaches the system-partition leader within `LeaderBalancerReportTtl`.
+- A move meets the planner's rules in [Leader Count](#leader-count) or [Measured Load](#measured-load). The imbalance gauges do not show this.
 - The eligible partitions are `Active` and stable, and their cooldown is complete.
-- The targets are voting members of the relevant partition groups.
+- Under replica placement, the selected targets host the partition.
 
-A rise in `raft.balancer.skipped_passes_total` usually means an incomplete global view of the reports.
+A rise in `raft.balancer.skipped_passes_total` usually means an incomplete global view of the reports. In a cluster with more peers than `GossipFanout`, raise `GossipFanout` or `LeaderBalancerReportTtl`, or lower `GossipInterval`.
 
 ### A Node Is Being Drained
 
@@ -217,7 +226,9 @@ Check the node's disk latency, filesystem stalls, RocksDB or SQLite pressure, an
 
 ### Suggestions Time Out
 
-Examine `raft.balancer.moves_total{outcome=timed_out}`. The usual causes are stale ownership information, a target that cannot accept the transfer, or a transport delivery failure. Another cause is a `SuggestionTimeout` that is shorter than the report propagation time.
+Examine `raft.balancer.moves_total{outcome=timed_out}`. The usual causes are stale ownership information, a target that cannot accept the transfer, or a transport delivery failure. Another cause is a `SuggestionTimeout` that is shorter than the time a report takes to reach the controller.
+
+Under replica placement, a target that does not host the range is another cause. The planner can choose any live roster voter, but the current leader refuses a target that is not a peer of the partition. The controller gets no refusal message. It records `timed_out` at `SuggestionTimeout`, then applies `MoveCooldown` to that partition. The node logs the transfer outcome at `Information` level.
 
 ### Leadership Moves Too Often
 

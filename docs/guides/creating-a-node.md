@@ -4,7 +4,7 @@ A node is one member of a Kommander cluster. In code, a node is one `RaftManager
 
 You choose each part of the node yourself: where it stores the log, how it sends messages, and how it finds its peers. You can therefore embed Kommander in the host and the infrastructure that your service already uses.
 
-`RaftManager` is the primary implementation of `IRaft`. A node combines these parts: the configuration, the discovery, the storage, the communication, a hybrid logical clock, the partition executors, and the fair WAL schedulers. The WAL is the write-ahead log.
+`RaftManager` is the primary implementation of `IRaft`:
 
 ```csharp
 IRaft raft = new RaftManager(
@@ -31,28 +31,13 @@ Use a unique `NodeId` when you can. Kommander derives one from `NodeName` if `No
 | Partition executors | Run the state machine of each partition serially. The Raft state then has one owner. |
 | `ReadScheduler` / `WalScheduler` | Run the synchronous WAL reads and writes on fair worker queues. The queues are partition-aware. |
 
-Kommander includes RocksDB, SQLite, and in-memory WAL adapters. The external [Solarium WAL](../operations/solarium-wal.md) is another durable `IWAL` option and is passed to the same `RaftManager` constructor.
-
-<ArchDiagram
-  group="One Kommander node"
-  sources={[
-    {label: 'RaftConfiguration', icon: 'chip'},
-    {label: 'IDiscovery', icon: 'server'},
-    {label: 'IWAL', icon: 'database'},
-    {label: 'ICommunication', icon: 'server'},
-    {label: 'HybridLogicalClock', icon: 'chip'},
-  ]}
-  hub={{label: 'RaftManager', icon: 'layers'}}
-  targets={[
-    {label: 'Partition executors', sub: 'One serial owner for each partition', icon: 'log'},
-    {label: 'ReadScheduler / WalScheduler', sub: 'Fair, partition-aware WAL I/O queues', icon: 'database'},
-  ]}
-  title="The RaftManager constructor combines RaftConfiguration, IDiscovery, IWAL, ICommunication, and a HybridLogicalClock. The RaftManager then runs the partition executors and the ReadScheduler and WalScheduler."
-/>
+Kommander includes RocksDB and SQLite WAL (write-ahead log) adapters, and an in-memory adapter that is for tests only and keeps nothing across a restart. The external [Solarium WAL](../operations/solarium-wal.md) is another durable `IWAL` option and is passed to the same `RaftManager` constructor.
 
 ## Lifecycle
 
-Subscribe to the restore callback and the replication callback first. Then call `JoinCluster`:
+With a network transport, the node also needs a host that receives messages from its peers. Set that up first, as [Hosting Endpoints](hosting-endpoints.md) shows. [Getting Started](../getting-started.md) has a complete program.
+
+Subscribe to the restore callback and the replication callback. Then call `JoinCluster`:
 
 ```csharp
 raft.OnLogRestored += RestoreLog;
@@ -62,13 +47,19 @@ using CancellationTokenSource joinTimeout = new(TimeSpan.FromSeconds(30));
 await raft.JoinCluster(joinTimeout.Token);
 ```
 
-You can pass no cancellation token of your own. `JoinCluster` then uses an internal timeout of 60 seconds. The timeout applies to the wait for the system partition to initialize the user partitions.
+`JoinCluster` returns after the system partition commits the partition map and starts the user partitions. It therefore needs a quorum of the system partition's voters, so one node of a three-node cluster cannot finish it alone. It does not wait for the user partitions to elect leaders. Call `WaitForLeader` before your first write.
 
-Call `LeaveCluster` at shutdown:
+`RaftConfiguration.JoinTimeout`, 60 seconds by default, always limits that wait and throws a `TimeoutException`. Your cancellation token can end the wait sooner, but it cannot extend it.
+
+For a routine restart, stop the process. The node stays in the roster and comes back as the same member. If the node stays down longer than `DeadMemberEvictionGrace`, 10 minutes by default, the cluster can evict it.
+
+Call `LeaveCluster` only when the node leaves for good. It first tries to commit the removal of the node from the roster, and then stops the node even if the removal did not commit:
 
 ```csharp
 await raft.LeaveCluster(dispose: true);
 ```
+
+See [Graceful Leave And Decommission](dynamic-cluster-membership.md#graceful-leave-and-decommission).
 
 ## Cluster Visibility
 

@@ -14,14 +14,16 @@ Without coordination, those two databases use separate RocksDB memory resources.
   title="The Kommander RocksDbWAL and the host RocksDB database in one process both borrow RocksDbSharedResources, which holds one LRU block cache and one write-buffer manager. Their on-disk files stay separate."
 />
 
-The feature is opt-in. `RocksDbWAL` behaves as before if you pass no shared resources. Use the feature when all of these conditions are true:
+The bundle also helps a node that runs only `RocksDbWAL`. Without a bundle, no budget bounds the memory of the WAL's table readers, and it grows with live SST bytes. With a bundle, that memory moves under the block cache budget.
 
-- Your process runs the `RocksDbWAL` of Kommander.
-- The same process also opens another RocksDB database.
-- The total memory usage matters.
-- You want one bounded budget for the cache and the memtables instead of independent RocksDB budgets.
+The feature is opt-in. `RocksDbWAL` behaves as before if you pass no shared resources. Use the feature when your process runs the `RocksDbWAL` of Kommander, the total memory usage matters, and either of these is true:
 
-It does not apply to `SqliteWAL`, to `InMemoryWAL`, or to a process with only one RocksDB database. Do not use this feature to share data between the databases. It covers the in-process RocksDB memory objects only.
+- The same process also opens another RocksDB database, and you want one budget for the cache and the memtables instead of independent RocksDB budgets.
+- The WAL is the only database, and you want to bound its table-reader memory.
+
+The budget is a target, not a hard limit. The block cache is deliberately soft, and the write-buffer manager does not stall writes, so usage can go above the budget. Kommander chooses this because a hard limit would surface as write errors or stalls when a database that shares the budget flushes a memtable.
+
+It does not apply to `SqliteWAL` or to `InMemoryWAL`. Do not use this feature to share data between the databases. It covers the in-process RocksDB memory objects only.
 
 ## What It Shares
 
@@ -55,7 +57,18 @@ IWAL wal = new RocksDbWAL(
 );
 ```
 
-Then put the same `shared.BlockCache` and `shared.WriteBufferManagerHandle` into the RocksDB options of the host application. Do this before that database opens.
+Then put the same `shared.BlockCache` and `shared.WriteBufferManagerHandle` into the RocksDB options of the host application. Do this before that database opens. The handle is a raw native pointer, so it needs a native call on the host's `DbOptions`:
+
+```csharp
+using RocksDbSharp;
+
+BlockBasedTableOptions tableOptions = new BlockBasedTableOptions()
+    .SetBlockCache(shared.BlockCache); // Apply to every column family.
+
+Native.Instance.rocksdb_options_set_write_buffer_manager(
+    dbOptions.Handle,
+    shared.WriteBufferManagerHandle);
+```
 
 There is no `RaftConfiguration` property for this feature. The host already selects the WAL adapter. Therefore, you configure the sharing when you pass `sharedResources` to the `RocksDbWAL` constructor.
 
@@ -68,18 +81,9 @@ There is no `RaftConfiguration` property for this feature. The host already sele
 
 The memtable budget is inside the total cache budget. Therefore, `memtableBudgetBytes` must be less than `totalBytes` or equal to it.
 
-Start conservatively. For example:
-
-```csharp
-RocksDbSharedResources shared = RocksDbSharedResources.CreateWithUnifiedBudget(
-    totalBytes: 512L * 1024 * 1024,
-    memtableBudgetBytes: 128L * 1024 * 1024
-);
-```
-
 The RocksDB memtable usage depends on the column families. The RocksDB WAL of Kommander uses several column families. A shared memtable budget that is too small can cause frequent flushes. It can also couple the write behavior of the host database to the WAL write path of Kommander.
 
-You can see that coupling in the write path. Then share the block cache only in the host database. Do not attach the shared write-buffer manager there. The block cache is often the larger duplicate resource on the read side.
+If you see that coupling in the write path, share the block cache only in the host database, and do not attach the shared write-buffer manager there. The block cache is often the larger duplicate resource on the read side.
 
 ## Ownership And Lifetime
 
@@ -119,20 +123,13 @@ An early disposal of the bundle must not cause a crash, because RocksDB keeps na
 | Property | Meaning |
 | --- | --- |
 | `MemtableMemoryUsage` | The current bytes that the shared write-buffer manager tracks. This value rises when a database that shares the manager writes data. |
-| `BlockCache.GetUsage()` | The current occupancy of the block cache. This value is most useful after read traffic fills the cache. |
+| `BlockCache.GetUsage()` | The current occupancy of the block cache. This value is most useful after read traffic fills the cache. In a pure append workload, it can stay almost constant. |
 
 To verify the sharing, watch `MemtableMemoryUsage` during a write through Kommander and a write through the host database. Both databases draw from the same budget if both writes move that shared counter.
 
-Kommander also exports RocksDB WAL memory gauges through the `Kommander` meter:
+Kommander also exports RocksDB WAL memory gauges through the `Kommander` meter. See [RocksDB WAL Health Gauges](./wal-diagnostics.md#rocksdb-wal-health-gauges) for the list.
 
-| Gauge | Meaning |
-| --- | --- |
-| `raft.wal.memtable_memory` | Native memtable memory used by the Kommander WAL engine. |
-| `raft.wal.block_cache_usage` | Current block-cache occupancy. With shared resources this is the whole shared cache, not only Kommander's share. |
-| `raft.wal.block_cache_pinned_usage` | Cache bytes that cannot be evicted right now. |
-| `raft.wal.table_readers_memory` | Table-reader memory still outside the block cache. This should stay much smaller when shared resources are configured. |
-
-Read these with process RSS and the host database's own metrics. The shared cache gauge can look large because it includes blocks used by every database that borrowed the cache; that is expected. The value that should shrink for Kommander's WAL after enabling shared resources is `raft.wal.table_readers_memory`, because index/filter blocks move under the shared cache budget.
+Read these with process RSS and the host database's own metrics. `raft.wal.block_cache_usage` can look large because it includes blocks used by every database that borrowed the cache; that is expected. The value that should shrink for Kommander's WAL after enabling shared resources is `raft.wal.table_readers_memory`, because index/filter blocks move under the shared cache budget.
 
 ## What Does Not Change
 
@@ -146,7 +143,7 @@ Shared RocksDB memory does not change these items:
 - the snapshot behavior and the checkpoint behavior
 - the network compatibility.
 
-It is an in-process memory optimization. It applies to a host that already runs more than one RocksDB database.
+It is an in-process memory optimization.
 
 ## Related Reading
 

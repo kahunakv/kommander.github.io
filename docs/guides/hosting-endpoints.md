@@ -19,6 +19,37 @@ flowchart LR
 
 Choose one transport and use it on every node. Map its routes in each process, as this page shows. For tests that run all the nodes in one process, use the in-memory transport. It needs no routes.
 
+The routes find the node through dependency injection, so register it as `IRaft` and start `JoinCluster` from the host:
+
+```csharp
+builder.Services.AddSingleton<IRaft>(services =>
+{
+    ILogger<IRaft> logger = services.GetRequiredService<ILogger<IRaft>>();
+
+    return new RaftManager(
+        configuration,
+        new StaticDiscovery(peers),
+        new RocksDbWAL(path: "./data", revision: "node-1", logger),
+        new GrpcCommunication(),
+        new HybridLogicalClock(),
+        logger
+    );
+});
+builder.Services.AddHostedService<RaftNodeService>();
+```
+
+```csharp
+public sealed class RaftNodeService(IRaft raft) : BackgroundService
+{
+    protected override Task ExecuteAsync(CancellationToken stoppingToken) =>
+        raft.JoinCluster(stoppingToken);
+}
+```
+
+:::warning Authenticate your nodes
+`NodeAuthenticationMode` defaults to `Disabled`. Anything that can reach these routes can then send log entries, votes, snapshots, and membership changes. Outside a loopback demo, configure `SharedSecret` or `MutualTls`. See [Security And Authentication](security-and-authentication.md).
+:::
+
 ## gRPC
 
 ```csharp
@@ -39,6 +70,15 @@ Use `GrpcCommunication` on the `RaftManager`:
 ICommunication communication = new GrpcCommunication();
 ```
 
+`GrpcScheme` defaults to `https://`, so each node must serve TLS on the port that it advertises. Give Kestrel a certificate on that port.
+
+For a local demo without TLS, set `GrpcScheme = "http://"` and give the port an HTTP/2-only endpoint. Kestrel's default endpoint speaks HTTP/1.1 only when it has no TLS, and gRPC then fails to connect:
+
+```csharp
+builder.WebHost.ConfigureKestrel(kestrel =>
+    kestrel.ListenLocalhost(port, listen => listen.Protocols = HttpProtocols.Http2));
+```
+
 ## REST/JSON
 
 ```csharp
@@ -55,9 +95,9 @@ Use `RestCommunication` on the `RaftManager`:
 ICommunication communication = new RestCommunication();
 ```
 
-For REST, configure `HttpScheme`, `HttpTimeout`, and `HttpVersion` on `RaftConfiguration`. For the transport authentication and the TLS settings, see [Security And Authentication](security-and-authentication.md).
+For REST, configure `HttpScheme`, `HttpTimeout`, and `HttpVersion` on `RaftConfiguration`. `HttpScheme` defaults to `https://`. Kommander refuses `http://` at startup while `TransportSecurity.RequireTls` is `true`, its default. `RequireTls` is a safety option: turn it off only for a local demo, because Raft traffic then travels in cleartext. For the transport authentication and the TLS settings, see [Security And Authentication](security-and-authentication.md).
 
-`MapRestRaftRoutes` maps these protocol endpoints now:
+`MapRestRaftRoutes` maps these protocol endpoints. A proxy or an allowlist in front of a node must pass all of them:
 
 | Method | Route |
 | --- | --- |
@@ -70,6 +110,13 @@ For REST, configure `HttpScheme`, `HttpTimeout`, and `HttpVersion` on `RaftConfi
 | `POST` | `/v1/raft/complete-append-logs-batch` |
 | `POST` | `/v1/raft/batch-requests` |
 | `GET` | `/v1/raft/get-leader/{partitionId}` |
+| `POST` | `/v1/raft/leave` |
+| `POST` | `/v1/raft/set-member-role` |
+| `POST` | `/v1/raft/get-follower-lag` |
+| `POST` | `/v1/raft/install-snapshot` |
+| `POST` | `/v1/raft/gossip` |
+| `POST` | `/v1/raft/ping` |
+| `POST` | `/v1/raft/ping-req` |
 
 ## In-Memory
 

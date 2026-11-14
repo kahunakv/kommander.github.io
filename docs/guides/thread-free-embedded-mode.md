@@ -46,13 +46,13 @@ If a WebAssembly app targets plain `net10.0`, it selects the normal assembly and
 
 ## Scheduling Model
 
-The thread-free build changes the default scheduler settings:
+The thread-free build uses these scheduler settings:
 
 | Setting | Thread-free value | Why |
 | --- | ---: | --- |
 | `EnableInternalSchedulingThreads` | `false` | The build cannot create worker threads. |
 | `EnableHostPumpedScheduling` | `true` | The node runs from the async host pump. |
-| `EnableSharedExecutorPool` | `true` | Dedicated partition threads are not available. |
+| `EnableSharedExecutorPool` | `true` | This is the default in every build. This build requires it, because dedicated partition threads are not available. |
 
 The host pump runs repeated non-blocking passes. A pass drains ready partition work, writes pending WAL batches, and flushes outbound transport work. When there is no work, it backs off briefly and wakes again when new work arrives.
 
@@ -86,6 +86,8 @@ The browser targets keep the pieces that can work without OS threads and unsuppo
 | Durable WALs | RocksDB and SQLite adapters are not included |
 | Multicast discovery | Not included |
 | Certificate-based transport security | Not supported in the browser build |
+
+With no server transport, the browser build ships no endpoints that accept inbound peer RPCs. The source tree's WebAssembly smoke test covers a single-node cluster only.
 
 The browser performs TLS itself. Configure `TransportSecurity.NodeAuthenticationMode` as `Disabled` or `SharedSecret`; `MutualTls`, client certificate paths, pinned server thumbprints, and insecure certificate validation are refused by validation in the browser build.
 

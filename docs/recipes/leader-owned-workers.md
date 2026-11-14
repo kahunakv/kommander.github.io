@@ -1,8 +1,10 @@
 # Leader-Owned Workers
 
-Use Kommander when a cluster should have exactly one active coordinator for a shard of work, while still allowing another node to take over after failure.
+Use Kommander when a shard of work should have one active coordinator at a time, and another node should take over after a failure.
 
-In this recipe, a "coordinator" is a loop that decides what should happen next. It might assign queue work, start a polling cycle, or schedule the next batch. The goal is not to make one process special forever. The goal is to let the current Raft leader act, and let another node take over if leadership changes.
+Kommander guarantees that only one coordinator can commit decisions. It cannot guarantee that only one coordinator is running. A former leader that a network failure cut off believes that it still leads until it hears otherwise, so it can keep acting locally for a short time. It cannot commit, so fence its work as this recipe shows.
+
+In this recipe, a "coordinator" is a loop that decides what should happen next. It might assign queue work, start a polling cycle, or schedule the next batch. The current Raft leader runs the coordinator, and another node takes over when leadership changes.
 
 ## Problem
 
@@ -17,7 +19,7 @@ Running the worker on every node can duplicate work. Running it on one fixed nod
 
 ## When This Is a Good Fit
 
-Use this pattern when work can be divided into stable shards, such as a tenant, account, queue, region, or resource group. Each shard maps to one Kommander partition, and the leader for that partition is the only node allowed to coordinate that shard.
+Use this pattern when work can be divided into stable shards, such as a tenant, account, queue, region, or resource group. Each shard maps to one Kommander partition, and the leader for that partition is the node that coordinates that shard.
 
 This is especially useful when duplicate coordination would be expensive or confusing, but temporary failover is acceptable. For example, if node-a crashes, node-b can become leader and continue after reading the committed decisions.
 
@@ -39,24 +41,46 @@ int partitionId = raft.GetPrefixPartitionKey("tenant-42");
 if (!await raft.AmILeader(partitionId, cancellationToken))
     return;
 
+// A node that stepped down and led again in a newer term refuses this write.
+long term = raft.GetPartitionTerm(partitionId);
+
 RaftReplicationResult result = await raft.ReplicateLogs(
     partitionId,
     "WorkerTick",
     JsonSerializer.SerializeToUtf8Bytes(new WorkerTick("tenant-42")),
+    expectedTerm: term,
     cancellationToken: cancellationToken
 );
+```
+
+Start and stop the loop from the leadership events, so that only the current leader runs it. Keep these handlers quick, because they run on the partition's executor:
+
+```csharp
+raft.OnLeaderChanged += (partitionId, leader) =>
+{
+    if (leader == raft.GetLocalEndpoint())
+        coordinators.Start(partitionId, raft.GetPartitionTerm(partitionId));
+
+    return Task.FromResult(true);
+};
+
+raft.OnLeadershipLost += (partitionId, term) =>
+{
+    coordinators.Stop(partitionId);
+    return Task.CompletedTask;
+};
 ```
 
 ## Applying State
 
 Use `OnReplicationReceived` to record that a worker decision was committed. The callback should update your local state machine, not perform unbounded external side effects inline.
 
-For example, a callback can mark that tenant `tenant-42` is ready for a polling cycle. A separate worker can then notice that state and call the external API with an idempotency key.
+For example, a callback can mark that tenant `tenant-42` is ready for a polling cycle. The callback runs on every replica of the partition, so every replica marks the tenant as ready. Run the worker that notices this state only on the leader, or you recreate the duplicate work that this recipe prevents. The worker then calls the external API with an idempotency key.
 
 ```csharp
 raft.OnReplicationReceived += (partitionId, log) =>
 {
-    if (log.Type == "WorkerTick")
+    if (log.LogType == "WorkerTick")
         workerState.ApplyTick(log.LogData!);
 
     return Task.FromResult(true);
@@ -74,7 +98,9 @@ sequenceDiagram
     K-->>C: true
     C->>K: ReplicateLogs WorkerTick
     K-->>C: Committed
-    K-)S: OnReplicationReceived, ApplyTick
+    K-)S: OnReplicationReceived, ApplyTick on every replica
+    W->>K: AmILeader(partitionId)
+    K-->>W: true
     W->>S: Is tenant-42 ready?
     S-->>W: Ready
     W->>X: Poll with idempotency key
@@ -87,6 +113,7 @@ Kommander decides which commands are committed and in what order. Your applicati
 
 ## Notes
 
-- Recheck leadership before each coordination cycle.
+- Recheck leadership before each coordination cycle. `AmILeader` reports local belief. Before an action that a stale leader must not take, call `ConfirmLeadershipAsync`, which checks with a quorum.
+- A confirmation cannot stop a worker that pauses right after it. If an external system must reject a stale worker, send the term with each request and let that system refuse an older term.
 - Make side effects idempotent because a leader can fail after committing a decision but before completing external work.
 - Keep work partition keys stable so leadership maps predictably.

@@ -4,13 +4,7 @@ The failure detector finds nodes that stopped answering. Kommander needs it for 
 
 The detector is on by default. All the built-in transports support it, and you do not need to configure it. It probes one random peer every second (`PingInterval`). Read this page to tune the timing, or to understand why a node shows as `Suspect` or `Dead`. If you set `PingInterval` to zero to turn the detector off, also set `EnableQuiescence = false`.
 
-Kommander uses a failure detector in the SWIM style. The detector tracks the apparent liveness of each cluster node.
-
-SWIM gives node-level liveness. It answers questions of this type:
-
-- Is `node-a:7000` reachable?
-- Must this node be `Suspect`?
-- Was it unreachable long enough to be `Dead`?
+Kommander uses a failure detector in the SWIM style. The detector tracks the apparent liveness of each node, for example `node-a:7000`. It marks a node `Suspect` when the node stops answering, and `Dead` when the node stays unreachable for long enough.
 
 SWIM does not decide Raft leadership. It does not change the quorum membership directly. Raft still makes those decisions.
 
@@ -77,7 +71,7 @@ stateDiagram-v2
     Alive --> Suspect: Direct and indirect probes fail
     Suspect --> Alive: Ack or a newer Alive incarnation
     Suspect --> Dead: Still Suspect after SuspicionTimeout
-    Dead --> Alive: Last-chance direct probe answers
+    Dead --> Alive: Direct probe answers, or a newer Alive incarnation
     Dead --> Removed: RemoveMember commits after DeadMemberEvictionGrace
     Removed --> [*]
 ```
@@ -90,7 +84,12 @@ SWIM uses an incarnation counter. The counter prevents a stale suspicion that wi
 
 A healthy node can learn that other nodes marked it `Suspect`. It then increments its incarnation and gossips a newer `Alive` record. Gossip is the exchange of membership messages between nodes. The other nodes accept the newer incarnation and clear the stale suspicion.
 
-`Dead` is terminal for ordinary refutation through gossip. The eviction path still makes one final direct probe before the removal. If the node responds, Kommander restores the liveness entry and skips that eviction pass.
+A rumor cannot downgrade `Dead`. Two things can clear it, so a restarted node does not stay `Dead` until eviction:
+
+- Any direct probe that gets an answer, in an ordinary probe round or in the last-chance probe before eviction. The prober restores the node to `Alive` with a higher incarnation.
+- A higher incarnation from the node itself, after it learns through gossip that others marked it `Suspect` or `Dead`.
+
+The eviction path still makes one final direct probe before the removal. If the node responds, Kommander restores the liveness entry and skips that eviction pass.
 
 ## Raft Still Controls Eviction
 
@@ -114,7 +113,7 @@ That keeps the safety boundary clear:
 | `PingTimeout` | `500 ms` | The timeout of a direct probe or an indirect probe. A lower value detects a failure faster. It can also cause more false positives on a slow network. |
 | `IndirectPingFanout` | `2` | The number of relay peers used after a direct ping times out. |
 | `SuspicionTimeout` | `5 s` | The time that a node can stay `Suspect` before it becomes `Dead`. |
-| `DeadMemberEvictionGrace` | `2 min` | The time that a node must stay `Dead` before the system-partition leader can evict it. |
+| `DeadMemberEvictionGrace` | `10 min` | The time that a node must stay `Dead` before the system-partition leader can evict it. |
 | `EnableAutoRejoin` | `true` | Permits an evicted node that still runs to rejoin automatically through dynamic membership. |
 
 When `EnableQuiescence = true`, `PingInterval` must also be:
@@ -143,7 +142,7 @@ A custom transport can keep the default implementations that return a failure. S
 
 - Use a `PingInterval` and a `PingTimeout` that fit the latency of your network.
 - Increase `SuspicionTimeout` if a temporary network stall causes a false `Dead` transition.
-- Keep `DeadMemberEvictionGrace` long enough for routine restarts and cold WAL opens. The WAL is the write-ahead log.
+- Size `DeadMemberEvictionGrace` to the longest outage the cluster should ride through with its roster intact, not to a routine restart. Eviction is expensive to undo: an evicted member must join again as a learner, and it votes again only after it catches up on every partition. On three voters, eviction gains nothing. The roster shrinks to two voters, so one more failure is an outage either way. Eviction helps on larger clusters with spare nodes, where placement can re-replicate the evicted member's ranges. Set the grace to the outage length past which that is better than waiting for the member.
 - Do not disable SWIM while quiescence is enabled.
 - Examine the membership changes and the liveness logs together when you diagnose an eviction.
 

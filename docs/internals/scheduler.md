@@ -41,7 +41,7 @@ The executor starts by restoring the WAL. If restore fails, it stops instead of 
 
 ## Fair WAL Scheduler
 
-`FairWalScheduler` handles synchronous writes to `IWAL`.
+`FairWalScheduler` handles synchronous writes to `IWAL`. Compaction deletes are the exception: they run on the read scheduler so they do not contend with the write path.
 
 Its goals are:
 
@@ -75,7 +75,7 @@ flowchart LR
     IW -. "completions" .-> EX
 ```
 
-This is a group-commit optimization. For RocksDB, the grouped call becomes one `WriteBatch` and one `db.Write` / fsync even when many partitions are included.
+This is a group-commit optimization. For RocksDB, the grouped call becomes one `WriteBatch` and one `db.Write` even when many partitions are included. With `syncWrites: true`, the default, that write includes one fsync, the flush that makes data durable on disk. `InMemoryWAL` does no fsync.
 
 Application-facing batching such as `ReplicateEntries` happens before this layer. It can turn mixed typed records into fewer Raft proposals for one partition. The WAL scheduler then treats those proposal writes like ordinary partition-tagged WAL work and may coalesce them with other ready partitions.
 
@@ -101,8 +101,8 @@ Read work can also be coalesced when callers submit compatible batchable reads f
 
 ## Backpressure
 
-The fair schedulers have per-partition queue limits. When the limit is reached, callers get a backpressure exception instead of silently creating an unbounded backlog.
+The fair schedulers have per-partition queue limits. When the limit is reached, the enqueue throws a backpressure exception instead of silently creating an unbounded backlog.
 
-This matters for consensus. If client work could grow without bounds, it could delay control-plane work such as heartbeats and vote handling.
+Without these limits, client work could grow without bound and delay control-plane work such as heartbeats and vote handling.
 
 For the full request path, including client proposal admission, WAL write limits, drain quanta, and how overload surfaces to callers, see [Backpressure And Admission Control](backpressure-and-admission-control.md).

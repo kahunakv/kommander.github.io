@@ -1,14 +1,12 @@
 # Backpressure And Admission Control
 
-Kommander uses several layers of backpressure and admission control to keep one hot partition or a burst of client traffic from overwhelming the runtime.
+Kommander uses several layers of backpressure and admission control to keep one hot partition or a burst of client traffic from overwhelming the runtime. Raft correctness work goes first, and lower-priority work gets bounded memory.
 
-The goal is simple: preserve Raft correctness work first, then bound memory growth for lower-priority work.
-
-## Why This Exists
+## Where Kommander Limits Work
 
 Without admission control, a leader could keep accepting more client proposals than its partition executor or WAL scheduler can safely drain. That would let memory usage grow without bound and could delay heartbeats, vote handling, append completions, and other control-plane work that Raft needs to stay healthy.
 
-Kommander addresses that in three places:
+Kommander addresses that in four places:
 
 1. the partition executor admission gate for client proposals
 2. the WAL write scheduler queue limits
@@ -32,17 +30,34 @@ The main configuration knob is:
 
 - `MaxQueuedClientProposalsPerPartition`
 
-When a client request such as `ReplicateLogs` enters the executor, the executor atomically reserves a client slot. If the post-increment depth exceeds the configured limit, the slot is released immediately and the request is rejected with `RaftOperationStatus.ProposalQueueFull`.
+When a client-class operation enters the executor, the executor atomically reserves a client slot. If the post-increment depth exceeds the configured limit, the slot is released immediately and the request is rejected with `RaftOperationStatus.ProposalQueueFull`.
+
+The gate covers more than `ReplicateLogs`. It also covers commits, rollbacks, checkpoints, ticket and state reads that reach the executor, and `ConfirmLeadershipAsync`.
 
 That means Kommander prefers fast rejection over silent queue growth.
 
 ## How Rejection Surfaces
 
-For application callers, a full per-partition client queue appears as:
+Proposals and checkpoints report overload as a status. Commit and rollback calls report it as an exception:
 
-- `RaftOperationStatus.ProposalQueueFull`
+| Where the pressure is | What the caller sees |
+| --- | --- |
+| Client queue full | `RaftOperationStatus.ProposalQueueFull` in the result, with no exception. `ConfirmLeadershipAsync` returns `false`. |
+| WAL scheduler queue full | `ReplicateLogs`, `ReplicateEntries`, and `ReplicateCheckpoint` return `RaftOperationStatus.ProposalQueueFull`. `CommitLogs` and `RollbackLogs` throw `BackpressureExceededException` (`Kommander.WAL.IO`). |
 
-The expected response is to back off and retry after a delay. This is an overload signal, not a permanent partition failure.
+```csharp
+RaftReplicationResult result = await raft.ReplicateLogs(
+    partitionId, "OrderCreated", payload, cancellationToken: cancellationToken);
+
+if (result.Status == RaftOperationStatus.ProposalQueueFull)
+{
+    // Not accepted. Back off, then retry.
+}
+```
+
+Both are overload signals, not permanent partition failures. The expected response is to back off and retry after a delay.
+
+`ProposalQueueFull` is a definite refusal from both gates: Kommander appended nothing, so a retry cannot duplicate the entry. The executor drains proposals in batches, and a refusal reaches only its own caller. The other proposals in the batch continue, and their callers wait for their own outcome.
 
 ## Layer 2: WAL Scheduler Backpressure
 
@@ -64,9 +79,11 @@ Relevant configuration:
 - batching of compatible writes up to `MaxWalBatchSize` per partition
 - cross-partition group commits across up to `MaxWalGroupBatchPartitions` ready partitions.
 
-If the scheduler cannot accept more write work, it throws `BackpressureExceededException`.
+If the scheduler cannot accept more write work, it throws `BackpressureExceededException`. On a leader's proposal path, Kommander turns that exception into `ProposalQueueFull`. See [How Rejection Surfaces](#how-rejection-surfaces).
 
 The Raft state machine and WAL code are written to treat that as a real admission failure. Mutable proposal state is snapshotted before WAL enqueue, so if the enqueue fails, the code restores the original log metadata instead of leaving half-mutated in-memory state behind.
+
+A follower's WAL queue can fill too. The follower does not throw. It answers the append with `FollowerWalSaturated`, and the leader pauses backfill to that peer for `FollowerSaturationBackoff` (default 1 s) and leaves its replication position alone, so the queue gets time to drain. Callers do not receive this status.
 
 ## Layer 3: Read Scheduler Backpressure
 
@@ -78,7 +95,7 @@ If too many reads are already queued for one partition, the scheduler throws:
 
 This is currently an internal scheduler guard, not a user-facing `RaftConfiguration` field. The scheduler uses its own per-partition default limit.
 
-This matters because reads such as restore, range reads, and compaction bookkeeping still consume bounded resources. Kommander does not assume reads are free.
+Reads such as restore, range reads, and compaction bookkeeping also use bounded resources, so the read queue has a limit too.
 
 ## Layer 4: Outbound Transport Budget
 
@@ -119,7 +136,7 @@ In practice:
 When a partition gets hot, Kommander pushes back in stages:
 
 1. If too many client proposals are already waiting in the partition executor, new proposals are rejected with `ProposalQueueFull`.
-2. If proposals reach the WAL path but the WAL scheduler is saturated, WAL enqueue can fail with backpressure.
+2. If proposals reach the WAL path but the WAL scheduler is saturated, the caller gets `ProposalQueueFull`, and Kommander restores the proposal state.
 3. If the system is doing too much synchronous WAL read work for one partition, the read scheduler can reject more reads for that partition.
 4. If one peer cannot drain outbound replication traffic, the dispatcher drops over-budget entry-carrying appends and retries them later.
 
@@ -129,7 +146,7 @@ flowchart LR
     G1 -->|yes| R1["Reject: ProposalQueueFull"]
     G1 -->|no| EX["Partition executor"]
     EX --> G2{"FairWalScheduler queue full?"}
-    G2 -->|yes| R2["BackpressureExceededException, proposal state restored"]
+    G2 -->|yes| R2["Reject: ProposalQueueFull, proposal state restored"]
     G2 -->|no| WAL[("IWAL write")]
     EX --> G4{"Peer queue over MaxOutboundQueueBytesPerPeer?"}
     G4 -->|yes| R4["Drop entry-carrying AppendLogs, heartbeat or backfill resends later"]
@@ -144,7 +161,7 @@ This layered design is deliberate. It stops overload near the source when possib
 ## Operational Guidance
 
 - Leave the defaults in place unless you have measured a real problem.
-- Treat `ProposalQueueFull` as a normal overload signal and retry with backoff.
+- Treat `ProposalQueueFull` from a proposal, and `BackpressureExceededException` from `CommitLogs` or `RollbackLogs`, as normal overload signals. Retry with backoff.
 - Do not disable queue limits casually. Setting proposal or WAL depth limits to unbounded values removes an important safety valve.
 - Keep `MaxOutboundQueueBytesPerPeer` positive unless a controlled test intentionally needs the older unbounded dispatcher behavior.
 - If you increase queue depths, verify that heartbeat latency and election behavior remain healthy under load.

@@ -24,6 +24,7 @@ dotnet test Kommander.Tests/Kommander.Tests.csproj --filter "FullyQualifiedName~
 dotnet test Kommander.Tests/Kommander.Tests.csproj --filter "FullyQualifiedName~TestThreeNodeCluster.TestJoinClusterAndMultiReplicateLogs"
 dotnet test Kommander.Tests/Kommander.Tests.csproj --filter FullyQualifiedName~Kommander.Tests.RaftSafety
 dotnet test Kommander.Tests/Kommander.Tests.csproj --filter FullyQualifiedName~Kommander.Tests.Scheduler
+dotnet test Kommander.Tests/Kommander.Tests.csproj --filter FullyQualifiedName~Kommander.Tests.Scheduling
 dotnet test Kommander.Tests/Kommander.Tests.csproj --filter FullyQualifiedName~Kommander.Tests.Simulation
 dotnet test Kommander.Tests/Kommander.Tests.csproj --filter FullyQualifiedName~Kommander.Tests.WAL
 dotnet test Kommander.Tests/Kommander.Tests.csproj --filter Category=ChaosSmoke
@@ -36,7 +37,8 @@ The test suite includes several areas worth knowing about:
 - `Kommander.Tests.Simulation`: deterministic simulation runtime with seeded randomness, replay logs, virtual time, and reproducible failure scenarios.
 - `Kommander.Tests.Simulation.Scenarios.Random`: seeded random scenario generator, validation corpus, trace shrinking, and replay reports.
 - `Kommander.Tests.Chaos`: real in-memory multi-node clusters with a nemesis transport, hash-chain state machines, continuous invariant checking, and failure reports.
-- `Kommander.Tests.Scheduler`: focused tests for partition executors, fair read/write schedulers, timer behavior, transport batching, and the system coordinator.
+- `Kommander.Tests.Scheduler`: focused tests for partition executors, fair read/write schedulers, timer behavior, transport batching, the system coordinator, partition splits and merges, and replica placement.
+- `Kommander.Tests.Scheduling`: a separate namespace that the `Scheduler` filter does not match. It tests the consensus paths on the executor, such as the fan-out order, backfill, candidacy and promotion gates, read-index confirmation, and snapshot install.
 - `Kommander.Tests.RaftSafety`: safety assertions for election safety, commit monotonicity, stale WAL completions, stale append responses, log matching, and system-partition restore behavior.
 - `Kommander.Tests.WAL`: RocksDB, SQLite, and automatic compaction coverage.
 

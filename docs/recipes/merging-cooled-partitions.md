@@ -2,7 +2,7 @@
 
 Use partition merges when traffic has cooled down and the cluster is carrying more user partitions than it needs.
 
-This is the natural companion to the split recipe. A system that can expand partitions under load should also be able to simplify itself when the pressure is gone.
+A merge reverses a split from [Splitting Hot Tenant Ranges](splitting-hot-tenant-ranges.md) after the load goes away.
 
 ## Problem
 
@@ -32,16 +32,22 @@ Merge the quiet source partition into a survivor partition that will continue se
 RaftPartitionLifecycleResult merged = await raft.MergePartitionsAsync(
     survivorPartitionId: 2,
     sourcePartitionId: 3,
-    plan: new RaftMergePlan
-    {
-        SurvivorPartitionId = 2,
-        SourcePartitionId = 3
-    },
     ct: cancellationToken
 );
+
+if (!merged.Success)
+{
+    // For example NodeIsNotLeader, when this node does not lead partition 0.
+    logger.LogWarning("Merge failed: {Status}", merged.Status);
+    return;
+}
 ```
 
-The source partition is drained and removed. The survivor remains the active partition for the combined hash range.
+The source partition enters `Draining` and is then removed, and Kommander deletes its WAL. The survivor remains the active partition for the combined hash range. `Draining` is a state in the partition map. It does not mean that data moved, and the second phase starts right after the first commits.
+
+:::warning Move your state before you merge
+No log entries move to the survivor, and the merge calls no state-transfer hook. After the merge, nothing can replay the source partition's log. Before you merge, make the source partition's state durable where the survivor can use it, or propose it again into the survivor.
+:::
 
 ```mermaid
 flowchart LR
@@ -66,8 +72,8 @@ After the merge:
 
 1. refresh the partition map
 2. stop routing new requests to the removed source partition
-3. retry stale requests that return `PartitionMoved`
-4. consolidate local state under the survivor partition.
+3. route again any request that fails. A write to the survivor with an old `expectedGeneration` returns `PartitionMoved`, and a write to the removed source throws a `RaftException`
+4. start serving the source range from the state that you moved before the merge.
 
 ```csharp
 raft.OnPartitionMapChanged += ranges =>
@@ -77,7 +83,7 @@ raft.OnPartitionMapChanged += ranges =>
 };
 ```
 
-If the application keeps per-partition projections or workers, this is the point where the source partition's local state should be folded into the survivor or rebuilt there.
+If the application keeps per-partition projections or workers, this is the point to stop the source partition's workers and to start using the state that you moved.
 
 ## What Your Application Owns
 
@@ -86,11 +92,11 @@ Kommander coordinates the replicated merge. Your application still owns:
 - deciding that the partitions are quiet enough to merge
 - ensuring the right node initiates the merge
 - tearing down source-partition local workers
-- consolidating application state and read models.
+- moving application state and read models before the merge.
 
 ## Notes
 
 - Partition `0` is reserved and cannot be merged.
-- The local node must be leader for both the survivor and the source partition.
+- The local node must lead the survivor, the source, and the system partition (`0`). The merge commits through partition `0`. A node that does not lead the survivor or the source gets a `RaftException`. A node that does not lead partition `0` gets a result with `Success` false and `NodeIsNotLeader`. See [Leadership Transfer](../operations/leadership-control.md#leadership-transfer).
 - For hash-range partitions, the ranges must be adjacent.
 - Merging is often easiest after leadership has been intentionally concentrated on one node.

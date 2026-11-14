@@ -37,7 +37,9 @@ stateDiagram-v2
 
 Leaders periodically send heartbeats. In Kommander, an empty append-log request acts as the heartbeat path.
 
-Followers track the last heartbeat using hybrid logical clock timestamps. If the leader is quiet for longer than the election timeout, a follower may begin the election path.
+Followers measure the time since the last leader contact on the monotonic tick source, not with hybrid logical clock timestamps, so a leader whose clock runs ahead cannot delay failover. If the leader is quiet for longer than the election timeout, the follower starts the pre-vote round.
+
+Quiescence changes this, and it is on by default (`EnableQuiescence`). An idle quiesced partition sends no heartbeats, so its followers ignore the timeout. They start the pre-vote round when SWIM, the node-level failure detector, reports the leader's node as `Suspect` or `Dead`, or when the leader has left the partition's replica set. See [Partition Quiescence](../guides/partition-quiescence.md).
 
 ## Election Timeout
 
@@ -48,16 +50,13 @@ Each partition chooses a randomized election timeout between:
 
 Randomized timeouts reduce the chance that many followers become candidates at the same time.
 
-When `ElectionTimeoutSeed` is set, each partition derives its random sequence from `ElectionTimeoutSeed ^ partitionId` instead of `Random.Shared`. That makes election timing reproducible for tests and simulations while still keeping partitions distinct.
+When `ElectionTimeoutSeed` is set, each node derives its random sequence from the seed, the partition id, and its own node id, instead of `Random.Shared`. That makes election timing reproducible for tests and simulations. The node id matters: if every node in a partition shared one sequence, they would retry at the same instant and split the vote every time.
 
-If an election fails to find quorum, Kommander increases the timeout using:
-
-- `StartElectionTimeoutIncrement`
-- `EndElectionTimeoutIncrement`
+If an election fails to find quorum, the node returns to follower and draws a new random timeout from the same range. There is no backoff, because a growing timeout would push the nodes toward the same upper bound, where they fire together and split the vote again. `StartElectionTimeoutIncrement` and `EndElectionTimeoutIncrement` still exist on `RaftConfiguration`, but no runtime code reads them, so changing them has no effect.
 
 ## PreVote Phase
 
-Kommander implements the Raft pre-vote pattern from section 9.6 of the Raft paper.
+Kommander implements the Raft pre-vote pattern.
 
 Before a follower increments its term or becomes a candidate, it first runs a side-effect-free pre-vote round for `currentTerm + 1`.
 
@@ -76,11 +75,19 @@ Peers only grant a pre-vote when:
 
 Pre-vote requests and replies carry a `PreVote` flag on the vote RPCs so the transport can distinguish probes from real elections.
 
-This matters because an isolated or stale node can no longer keep inflating terms and disrupting a healthy leader. If it cannot win a quorum, it never gets promoted into a real election.
+As a result, an isolated or stale node cannot keep inflating terms and disrupting a healthy leader. Without a quorum, it never starts a real election.
 
 ## Becoming Candidate
 
-Before becoming a candidate, a node checks whether it appears outdated compared with known commit indexes from other nodes. If it is behind, it does not start leadership and backs off.
+Kommander has no global "am I outdated?" check. Each voter judges the candidate's log when it answers a vote request, so a node that is behind fails to reach quorum.
+
+A node does hold back its own candidacy in three cases:
+
+- Its oldest WAL write has been unanswered past `WalStallStepDownTimeout`. A stalled disk must not win a term.
+- Your application withheld its candidacy with `SetCandidacyWithheld`, because its local state is incomplete.
+- Its log has a gap and it knows a fresher live voter. This deferral stops after 10 rounds, so a peer that never campaigns cannot block the node forever.
+
+A partition quarantined for lost acknowledged entries neither votes nor campaigns. See [Lost Acknowledged Entries](wal.md#lost-acknowledged-entries).
 
 When a follower reaches pre-vote quorum, Kommander promotes it into a real election. At that point it:
 
@@ -126,16 +133,14 @@ Some repair is destructive: it can truncate an orphaned tail or skip over a gap 
 
 The default is `30 s`. Set it above the normal restart time for a voter in your environment. The grace is still bounded; after it expires, Kommander can self-repair so a permanently missing peer does not leave the partition leaderless forever.
 
-## Why PreVote Helps
+## PreVote During Network Partitions
 
-Pre-vote mainly improves behavior during partitions and recoveries.
-
-One concrete case is a follower that becomes isolated while the other two nodes in a three-node cluster continue making progress. Without pre-vote, that stale follower can come back with an inflated term and create avoidable election churn. With pre-vote, it probes first, fails to get quorum while isolated, and rejoins as a follower when communication is restored.
+Pre-vote helps most during network partitions and recoveries. For example, a follower becomes isolated while the other two nodes in a three-node cluster continue making progress. Without pre-vote, that stale follower can come back with an inflated term and create avoidable election churn. With pre-vote, it probes first, fails to get quorum while isolated, and rejoins as a follower when communication is restored.
 
 ## Heartbeat Throttling
 
 Leaders throttle repeated heartbeats with the `RecentHeartbeat` window.
 
-Kommander scopes that throttle key by both node and partition. That matters because one node can host many partitions at once. If throttling were keyed only by node, one active partition could suppress heartbeats for every other partition on the same follower and trigger avoidable elections.
+Kommander keys that throttle by both node and partition, because one node can host many partitions. A throttle keyed only by node would let one active partition suppress heartbeats for every other partition on the same follower, and trigger avoidable elections.
 
 `RecentHeartbeat` is measured with the monotonic tick source, not by subtracting hybrid-logical-clock timestamps from peers. That keeps a skewed peer clock from freezing heartbeat de-dup and silencing the repair path. The configuration must keep `RecentHeartbeat < HeartbeatInterval`; set it to `TimeSpan.Zero` in special test harnesses that intentionally disable the window.

@@ -1,8 +1,12 @@
 # Replicated Configuration
 
-Use Kommander to replicate operational configuration changes across all nodes in a service.
+Use Kommander to replicate operational configuration changes across the nodes of a service.
 
-In this recipe, configuration is not edited independently on every node. Instead, each change is recorded as a command in Kommander. Every replica that hosts the configuration partition applies the same commands in the same order, so they build the same configuration view.
+In this recipe, each configuration change is a command that Kommander replicates. Every replica that hosts the configuration partition applies the same commands in the same order, so all replicas reach the same configuration.
+
+Replicas apply a command at slightly different times, so two replicas can briefly differ. When a read must see every committed change, gate it on `ConfirmLeadershipAsync` on the leader or on `ConfirmLocalApplicationAsync` on a follower.
+
+By default, every voter hosts every user partition. With `ReplicationFactor` set, only the partition's replicas receive the commands. A node outside that set must read the configuration from a replica, which `GetPartitionReplicas` lists.
 
 ## Problem
 
@@ -36,26 +40,29 @@ flowchart LR
     A1 --> S1[("configurationStore")]
     A2 --> S2[("configurationStore")]
     A3 --> S3[("configurationStore")]
-    classDef leader fill:#008f63,color:#ffffff,stroke:#04241b
 ```
 
-The command should describe the change, not just the final in-memory object. This makes startup recovery simpler because a node can replay the committed changes to rebuild its local configuration cache.
+The command should describe the change, not just the final in-memory object. This makes startup recovery simpler because a node can replay the committed changes that follow the last checkpoint on top of its stored configuration.
 
 ```csharp
 record SetConfigValue(string Key, string Value, long Version);
 
 int partitionId = raft.GetPrefixPartitionKey("config");
 
-await raft.ReplicateLogs(
+RaftReplicationResult result = await raft.ReplicateLogs(
     partitionId,
     "SetConfigValue",
     JsonSerializer.SerializeToUtf8Bytes(new SetConfigValue(
         "routing.us-east.weight",
         "75",
-        version: 42
+        Version: 42
     )),
     cancellationToken: cancellationToken
 );
+
+// ProposalTimeout and ProposalOutcomeUnknown can still commit: read before you retry.
+if (!result.Success)
+    return;
 ```
 
 ## Applying State
@@ -67,7 +74,7 @@ This local store can be an in-memory dictionary, a database table, or another pr
 ```csharp
 raft.OnReplicationReceived += (partitionId, log) =>
 {
-    if (log.Type == "SetConfigValue")
+    if (log.LogType == "SetConfigValue")
     {
         SetConfigValue command =
             JsonSerializer.Deserialize<SetConfigValue>(log.LogData!)!;
@@ -87,4 +94,4 @@ Your service owns validation, authorization, schema choices, and how configurati
 
 - Include versions in your payload if clients need optimistic checks.
 - Keep command payloads small. Large binary configuration should live in object storage, with Kommander replicating the reference and version.
-- Rebuild the in-memory configuration cache from `OnLogRestored` during startup.
+- An in-memory configuration cache can rebuild from `OnLogRestored` only while the partition has no committed checkpoint. After the first checkpoint, keep the configuration in durable storage.

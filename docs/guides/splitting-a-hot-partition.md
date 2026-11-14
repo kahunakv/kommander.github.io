@@ -11,7 +11,7 @@ Typical signals are:
 
 A split spreads the work of one hot range over two partitions. Each partition is its own Raft group with its own leader, so the two halves can be led by different nodes.
 
-Kommander never splits a partition by itself. You decide when to split, and you call `SplitPartitionAsync` on the leader of the source partition. If your application keeps state for each partition, register an `IRaftStateMachineTransfer` on every node first, so the new partition receives its state.
+Kommander never splits a partition by itself. You decide when to split, and you call `SplitPartitionAsync` on a node that leads both the source partition and partition `0`. If your application keeps state for each partition, plan how that state moves. A registered `IRaftStateMachineTransfer` imports it on one node only, and the split can succeed even when that transfer fails. See [State Transfer Is Important](#state-transfer-is-important).
 
 This guide gives the operational flow of a split. For the full API, see [Elastic Partitions](./elastic-partitions.md).
 
@@ -51,7 +51,7 @@ Partition `0` stays reserved for the system metadata. It can never be the target
 Check these conditions first:
 
 - The source partition is a user partition. Its id is more than `0`.
-- The local node is the leader of the source partition.
+- The local node leads the source partition and partition `0`, the system partition. The map change replicates through partition `0`. A node that leads only the source gets `Status = NodeIsNotLeader`. [Merging Idle Partitions](./merging-idle-partitions.md#leadership-requirement) shows how to move a leadership.
 - Your application is ready to refresh its routing state.
 - Your application registered a state-transfer behavior, if the data must move with the new partition.
 
@@ -120,6 +120,13 @@ raft.RegisterStateMachineTransfer(new MyStateMachineTransfer());
 
 Without a state transfer, a split changes the routing. The new partition can then have no application state.
 
+A registered transfer does not guarantee the move either. `result.Success` means that the map change committed. It does not prove that state moved:
+
+- `ImportRange` runs once, on the node that coordinates the split. Your application must get the data to the other replicas of the target.
+- If the export or the import fails, the split still succeeds. `result.StateTransfer` reports the outcome.
+
+See [State Transfer During A Split](./elastic-partitions.md#state-transfer-during-a-split) for the details.
+
 ```mermaid
 sequenceDiagram
     participant App as Application
@@ -133,6 +140,7 @@ sequenceDiagram
         Sys->>X: ExportRange(plan, upToIndex)
         X-->>Sys: Snapshot stream
         Sys->>X: ImportRange(targetPartitionId, snapshot)
+        Note over Sys,X: On this node only. A failure is only logged.
     end
     Note over Sys: Phase 2 commits the map. Both are Active with a new generation
     Sys-->>SL: Status and generation
@@ -144,7 +152,7 @@ sequenceDiagram
 Use this sequence for a first implementation:
 
 1. Detect a constant high rate in the replicated log and WAL saturation. The WAL is the write-ahead log.
-2. Split the partition at the leader.
+2. Split the partition on a node that leads the source and partition `0`.
 3. Refresh the partition map on all the application nodes.
 4. Retry each `PartitionMoved` write with the new map.
 5. Make sure that different nodes lead the two partitions, if your goal is less fsync pressure. An fsync is a durable flush to disk.

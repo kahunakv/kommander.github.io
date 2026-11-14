@@ -8,20 +8,7 @@ To build and start a node, read [Creating A Node](../guides/creating-a-node.md).
 
 ## `RaftManager`
 
-`RaftManager` is the main runtime object. It owns:
-
-- local node identity and endpoint
-- discovery adapter
-- communication adapter
-- WAL adapter
-- hybrid logical clock
-- system partition
-- user partitions
-- fair read scheduler
-- fair WAL scheduler
-- timer service
-- transport dispatcher
-- system coordinator.
+`RaftManager` is the main runtime object. It owns the node's identity and endpoint, plus everything in this diagram. For what each component does, see [Main Components](../architecture/overview.md#main-components).
 
 ```mermaid
 flowchart LR
@@ -44,7 +31,7 @@ flowchart LR
     P0 -. "replicated ranges" .-> PN
 ```
 
-`JoinCluster` registers the node through discovery, starts the fair schedulers, creates the system partition, and waits until user partitions are initialized.
+`JoinCluster` registers the node through discovery, starts the fair schedulers, creates the system partition, and waits until user partitions are initialized. `JoinCluster(seeds)` skips the discovery registration and instead asks the seeds to admit the node as a learner. The diagram shows the discovery path.
 
 ```mermaid
 sequenceDiagram
@@ -68,19 +55,24 @@ sequenceDiagram
 
 `LeaveCluster` stops work in a deliberate order:
 
-1. stop timers so no new periodic work is injected
-2. stop user partition executors
-3. stop the system partition executor
-4. stop transport dispatch
-5. stop the system coordinator
-6. stop read and WAL schedulers
-7. optionally dispose owned resources.
+1. try to commit this node's removal from the cluster roster, if the node is in a committed roster with at least one other voter
+2. mark the node as no longer joined
+3. stop timers so no new periodic work is injected
+4. drain the partition queues
+5. stop the read and WAL schedulers while the executors still run, so WAL completions can be posted back
+6. drain the partition queues again to process those completions
+7. stop user partition executors
+8. stop the system partition executor
+9. stop the shared executor pool
+10. stop transport dispatch
+11. stop the system coordinator
+12. dispose owned resources when you pass `dispose: true`.
 
 ## System Partition
 
 Partition `0` is the system partition. It stores cluster metadata used by Kommander itself, especially partition ranges.
 
-Application code should not replicate data to partition `0`. Public replication APIs reject userland writes to the system partition.
+Application workload data belongs on user partitions. On partition `0`, public replication APIs reject only the reserved `_RaftSystem` log type, with a `RaftException`. Other log types are accepted and delivered to your callbacks. See [System Partition](../architecture/overview.md#system-partition) for when that is appropriate.
 
 ## User Partitions
 

@@ -2,7 +2,12 @@
 
 Checkpoints and compaction keep the WAL from growing without limit. The WAL is the write-ahead log. Without compaction, each node keeps every log entry of every partition. Disk use then grows for as long as the cluster runs.
 
-A checkpoint is a marker that your application writes into the log of a partition. It says that the application has a stable point there. After the checkpoint commits, compaction can remove the WAL entries that are older than it.
+A checkpoint is a marker that your application writes into the log of a partition. It records that the log prefix is durable in consensus. Kommander cannot verify that your application has a stable point there, so write a checkpoint only when it does. After the checkpoint commits, compaction can remove the WAL entries that are older than it.
+
+:::warning Compaction removes entries for good
+- If your application applies entries to its own storage asynchronously, set `ApplicationDurabilityProvider`. This is a safety option. Without it, only the checkpoint bounds compaction, so an application that has not durably applied an entry below the checkpoint cannot replay it after a crash. See [Application Durability Floor](./wal-commit-durability.md#application-durability-floor).
+- A follower that falls below the compaction floor can catch up only through a snapshot. If no transfer hook is registered, it stays stuck. See [Snapshot Installation](./snapshot-installation.md).
+:::
 
 Your application must do one thing for this to work. Automatic compaction is on by default: Kommander schedules a compaction pass on each partition every `10000` committed operations (`CompactEveryOperations`). But Kommander does not write checkpoints on a schedule of its own. If your application never calls `ReplicateCheckpoint`, the compaction passes run but usually find nothing to remove.
 
@@ -85,9 +90,11 @@ This is useful when an application keeps its own local snapshot. The application
 raft.SetMinRetainIndex(partitionId, snapshotIndex + 1);
 ```
 
-For the application deltas on partition `0`, this call is part of the contract for system-state snapshots. The retain floor is in memory. You must set it again after a process restart.
+This call and `AcquireRetentionHold` work on every partition that the node hosts, including partition `0`. They hold back compaction only and do not change where restart replay starts. For application deltas on partition `0`, also use `ApplicationDurabilityProvider`. See [System Partition State Snapshots](../guides/system-partition-state-snapshots.md).
 
-A value of `0` or lower gives no protection. The effective compaction boundary is the lower of two values: the last committed checkpoint and the retain floor.
+The retain floor is in memory. You must set it again after a process restart.
+
+A value of `0` or lower gives no protection. The retain floor is one of the floors that bound a compaction pass. See the diagram below.
 
 ## Retention Holds
 
@@ -109,6 +116,7 @@ Retention holds compose safely:
 - The disposal of a handle releases exactly one hold.
 - A second disposal of the same handle does nothing.
 - The holds are in memory. You must acquire them again after a restart.
+- A hold protects only the node that takes it. On a node that does not host the partition, the call returns a handle that protects nothing.
 
 `SetMinRetainIndex` is useful for one owner that publishes a local snapshot boundary continuously. `AcquireRetentionHold` is safer for short work such as a point-in-time recovery capture, a backup export, or concurrent consumers. Those consumers must not overwrite the floor of each other.
 

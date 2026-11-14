@@ -6,11 +6,9 @@ Machine clocks drift and jump, so a plain wall-clock time cannot order events sa
 
 Read this page when you use manual commit or rollback, because those calls take the HLC ticket of a proposal. Read it also when you want to know why tickets stay in order after a restart. You do not need to manage the clock. You create a `HybridLogicalClock` for the node, and Kommander advances it.
 
-## Why Not Just Use Wall-Clock Time?
+## HLC Properties
 
-Distributed systems cannot assume every machine has the exact same clock. Even with NTP, clocks can drift, jump, or produce timestamps that are very close together under high write concurrency.
-
-An HLC has three properties that are useful in practice:
+Even with NTP, clocks drift and jump, and high write concurrency produces timestamps that are very close together. An HLC has three properties that handle this:
 
 - It stays close to physical time, so timestamps remain operationally understandable.
 - It includes a logical counter, so events that happen at the same physical time can still be ordered.
@@ -54,6 +52,9 @@ RaftReplicationResult proposal = await raft.ReplicateLogs(
     autoCommit: false,
     cancellationToken: cancellationToken
 );
+
+if (!proposal.Success)
+    throw new InvalidOperationException($"Proposal failed: {proposal.Status}");
 
 await raft.CommitLogs(1, proposal.TicketId);
 ```

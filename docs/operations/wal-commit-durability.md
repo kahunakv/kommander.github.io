@@ -80,7 +80,7 @@ Use the linger in these conditions:
 
 Start with a small value such as `2 ms`. Then measure the result. A value of `0` keeps the default opportunistic batches.
 
-The linger window is adaptive. The worker does not wait for the full window if no other ready partition arrives. A full group batch also syncs immediately.
+The linger window is adaptive. The worker waits only while another partition has enqueued work that has not reached a write batch, and an arrival ends the wait. If nothing can arrive, the worker flushes immediately. A full group batch also syncs immediately.
 
 `ReplicateEntries` can reduce the proposal overhead and the transport overhead before the work reaches the WAL scheduler. A heterogeneous batch with auto-commit entries only is one proposal. A batch with a trailing manual group is one auto group plus a manual suffix. The WAL scheduler still controls the storage calls and the fsync coalescence through the same group commit settings.
 
@@ -112,6 +112,10 @@ This is a latency optimization. It removes one serial sync from the path that th
 It does not apply to an explicit two-phase write. In that case, the caller uses `autoCommit: false`, then calls `CommitLogs` or `RollbackLogs`. That path keeps its separate durable commit behavior.
 
 The lazy marker path applies only when the node already holds the entry durably as a proposed row. If a follower receives a `Committed` row or `CommittedCheckpoint` as the first local write for that log id, Kommander treats it as first durability and syncs it. This preserves crash durability for followers that receive the committed form before they have written the proposed form locally.
+
+:::warning Safety option
+Kommander classifies `WalSingleFsyncCommit` as a safety option, the class where a wrong value can break a safety or durability guarantee. The setting controls two things: when the client ticket releases, and whether a batch of markers alone skips its own fsync. The library documents no loss of durability in either mode, and crash recovery is the same in both. Still, treat a change to it as a safety change. Validate it with crash tests, not only with a latency benchmark.
+:::
 
 ## Fan-Out Before Local Write
 
@@ -148,7 +152,7 @@ Set `FanOutBeforeLocalWrite = false` when you want the older serial round shape 
 
 With `FollowerApplyInOwnTurn = true`, a follower acknowledges an append after its WAL work completes, then delivers the committed entries to `OnReplicationReceived` in maintenance turns. Replication traffic has a higher scheduler class, so the next append waits behind at most one application-delivery turn instead of every callback from the previous commit.
 
-This changes scheduling, not consistency. Entries are still delivered exactly once and in log order. The follower's applied cursor advances only after delivery, so `ConfirmLocalApplicationAsync` and linearizable read waits still wait for the application state. Partition `0` always applies inline.
+This changes scheduling, not consistency. Within one process lifetime, entries are still delivered exactly once and in log order. After a restart, Kommander can deliver entries again through `OnLogRestored`, so your restore path must be idempotent. See [Application Durability Floor](#application-durability-floor). The follower's applied cursor advances only after delivery, so `ConfirmLocalApplicationAsync` and linearizable read waits still wait for the application state. Partition `0` always applies inline.
 
 `FollowerApplyTurnTime` bounds the normal wall-clock duration of one turn and `FollowerApplyTurnBudget` bounds its normal entry count. When the backlog grows beyond eight entry budgets, Kommander delivers more work in a turn so a consumer slower than the commit stream slows the follower instead of growing memory without a bound.
 
@@ -163,7 +167,9 @@ Kommander handles that case conservatively:
 - The leader can supply the committed entries to the followers again through normal catch-up and backfill.
 - A node that restarts and becomes leader can recommit the durable proposed entries through the standard Raft rules.
 
-One invariant for the operator does not change. A write that the system acknowledges to the client reached quorum durability.
+A restarted node therefore serves a briefly truncated view of its own committed state, between the restore and the re-supply from the leader. This happens in both `WalSingleFsyncCommit` modes.
+
+One invariant for the operator does not change. On a durable adapter with `syncWrites: true`, a write that the system acknowledges to the client reached quorum durability.
 
 `IRaft.GetCommitIndex(partitionId)` reports the local published commit frontier, not an optimistic in-memory frontier. Kommander advances that published value only after the relevant WAL writes are durable on the local node. If a local write fails after an internal frontier moved forward, the protocol repair path can lower its private frontier so the leader re-ships the range, but external observers do not see that failed value as committed.
 
@@ -171,7 +177,17 @@ Follower durable-progress reports follow the same rule. A follower reports a com
 
 Kommander also persists Raft hard state for each partition: the current term and the endpoint voted for in that term. Election code records that state before it solicits votes or sends a granted vote. If the WAL cannot persist the hard state, the election attempt is abandoned and retried later instead of acting on a vote the node might forget after a crash.
 
-The RocksDB backend opens with `TolerateCorruptedTailRecords`. If a process or host dies with a torn RocksDB WAL tail, RocksDB can discard the corrupt tail record and reopen. Kommander then rebuilds the committed frontier conservatively and uses Raft catch-up to resupply anything needed from the current leader.
+The RocksDB backend opens with `TolerateCorruptedTailRecords`. If a process or host dies with a torn RocksDB WAL tail, RocksDB discards a record cut short at the end of the file and reopens. With `syncWrites: true`, that record was never acknowledged, so nothing that was promised is lost. Kommander then rebuilds the committed frontier conservatively and uses Raft catch-up to resupply anything needed from the current leader.
+
+Only a truncated tail is tolerated. `RocksDbWAL` treats other damage as a storage failure:
+
+| Damage | What the node does | Repair |
+| --- | --- | --- |
+| A checksum mismatch anywhere in a log file, or a closed log file that is missing or short | The open fails with `Corruption`, the node does not start, and `raft.wal.engine_fail_stops_total` increments. | Move the damaged directory aside and let the node rebuild from its peers. |
+| `Corruption` found while running | The engine fail-stops and refuses every write. Its partitions move to `EngineFailed`: a leader steps down, and they neither vote, campaign, nor acknowledge. This lasts for the life of the process. | The same as above. |
+| The live log file was cut or lost after its fsync | The open succeeds, but the sync ledger beside the engine shows that synced writes are missing. `raft.wal.lost_synced_writes_total` increments, and every partition on the engine moves to `LostAcknowledgedEntries`. | Automatic with a replication factor above one, once a leader reconciles the log. A single-voter partition stays leaderless until you restore the data or set `AcceptAndLog`. |
+
+In the `LostAcknowledgedEntries` state, a partition neither votes nor campaigns, but it keeps acknowledging what it really holds. That behavior comes from the default `LostAcknowledgedEntriesPolicy.Quarantine`. This option is a safety option: with `AcceptAndLog`, the partition votes and leads from the shorter log, so a committed entry can be overwritten. See [Storage Integrity](../internals/metrics-and-diagnostics.md#storage-integrity) for the metrics and the readiness probe.
 
 Durable WAL adapters also persist the partition's HLC floor. During restore, the node merges that floor into its hybrid logical clock before new proposal timestamps are created. That keeps proposal tickets monotonic across restarts, compaction, and narrowed replay.
 
@@ -180,6 +196,10 @@ Durable WAL adapters also persist the partition's HLC floor. During restore, the
 Raft durability and application durability are related, but they are not identical.
 
 The checkpoints of Kommander describe the prefix of the Raft log that consensus made durable. Your application can apply the committed entries to its own storage synchronously inside `OnReplicationReceived`. It can also apply them to an in-memory projection first and flush that projection later.
+
+:::warning Safety option
+`ApplicationDurabilityProvider` is `null` by default, and Kommander classifies it as a safety option. Without a provider, only the WAL checkpoint bounds compaction. An application that has not durably applied an entry below that checkpoint cannot replay it after a crash.
+:::
 
 Configure `ApplicationDurabilityProvider` if your application flushes asynchronously:
 
@@ -198,18 +218,21 @@ var config = new RaftConfiguration
 };
 ```
 
-The provider returns the highest WAL log id with a committed prefix that is durable in the storage of the application. Kommander uses that floor in two places:
+The provider returns the highest WAL log id with a committed prefix that is durable in the storage of the application. Kommander uses that floor in three ways:
 
-- The restart replay widens down to the floor. The runtime then delivers the committed entries above the durable point of the application again through `OnLogRestored`.
+- When the floor is below the last checkpoint, the restart replay widens down to the floor. The runtime then delivers the committed entries above the durable point of the application again through `OnLogRestored`.
+- When the floor is above the last checkpoint, the replay narrows: it starts at the floor, and the entries at or below the floor are not delivered again.
 - Compaction does not remove an entry above the floor, even when a Raft checkpoint is higher.
 
-Return `-1` for "no opinion". That value keeps the behavior that the checkpoint anchors. Return `0` when nothing is durably applied yet. The value must come from the durable storage of the application. It must be cheap to read. It must never be too high. A stale low value is safe, because the runtime can deliver the entries again. A value that is too high can hide the entries that the application still needs after a restart.
+Return `-1` for "no opinion". That value keeps the behavior that the checkpoint anchors. Return `0` when nothing is durably applied yet. The value must come from the durable storage of the application. It must be cheap to read. If one partition feeds several application stores, return the minimum across them.
+
+The value must never be too high. A stale low value is safe only if your restore path is idempotent, because the runtime delivers those entries again through `OnLogRestored`. A value that is too high loses data: compaction can remove entries before your application applied them, and a restore does not deliver entries at or below the floor.
 
 ## Configuration
 
 | Property | Default | Description |
 | --- | ---: | --- |
-| `WalSingleFsyncCommit` | `true` | Enables the single-fsync fast path for auto-commit. The client acknowledgement occurs when the proposed entry is durable on a quorum. The runtime writes the committed marker lazily. |
+| `WalSingleFsyncCommit` | `true` | **Safety option.** Enables the single-fsync fast path for auto-commit. The client acknowledgement occurs when the proposed entry is durable on a quorum. The runtime writes the committed marker lazily. |
 | `FanOutBeforeLocalWrite` | `true` | Sends proposals to followers while the leader's local write is queued. The quorum still waits for leader-local durability. |
 | `FollowerApplyInOwnTurn` | `true` | Acknowledges follower appends before application delivery and performs delivery in separate maintenance turns. |
 | `FollowerApplyTurnTime` | `100 us` | Normal time budget for one follower application-delivery turn. |
@@ -217,7 +240,7 @@ Return `-1` for "no opinion". That value keeps the behavior that the checkpoint 
 | `WalGroupCommitLingerMs` | `0` | The bounded adaptive wait, in milliseconds, that a WAL worker uses to gather more ready partitions into one group commit. `0` disables the linger and keeps the opportunistic batches. |
 | `MaxWalGroupBatchPartitions` | `64` | The maximum number of ready partitions that the scheduler coalesces into one group write. |
 | `MaxWalBatchSize` | `256` | The maximum number of WAL operations that the scheduler drains from one partition into one batch. |
-| `ApplicationDurabilityProvider` | `null` | The optional application durability floor. It widens the restart replay and fences the compaction. |
+| `ApplicationDurabilityProvider` | `null` | **Safety option.** The optional application durability floor. It adjusts the restart replay and fences the compaction. |
 | `WriteIOThreads` | `4` | The number of write workers in the WAL scheduler. |
 
 The two WAL durability settings are complementary:
@@ -237,7 +260,7 @@ These signals are useful:
 - `IRaft.GetPartitionWalQueueDepth`
 - `IRaft.GetPartitionCommitWaitMs`
 
-The scheduler internals also track:
+`FairWalScheduler` also tracks these counters. [WAL Diagnostics](./wal-diagnostics.md#wal-batch-metrics) shows how to read them:
 
 - `TotalBatchesWritten`
 - `TotalSyncBatchesWritten`
@@ -254,7 +277,7 @@ For the group commit linger, compare the average batch density before and after 
 - Keep the defaults for your first deployment on durable storage.
 - Keep `WalSingleFsyncCommit` enabled when the second commit sync dominates the write latency.
 - Keep `FanOutBeforeLocalWrite` enabled unless you are comparing against the older serial round or isolating a storage failure path.
-- Disable `WalSingleFsyncCommit` only when you need the older behavior. In that behavior, the committed markers on the disk alone identify the complete committed frontier immediately after a local restart.
+- Disable `WalSingleFsyncCommit` only when you want the commit fsync back on the client's path, for example for a comparison. The setting moves the client acknowledgement and the fsync batching of the markers. It does not change crash recovery, and in neither mode do the markers on disk identify the committed frontier after a crash.
 - Configure `ApplicationDurabilityProvider` when the application applies the committed entries to its storage asynchronously.
 - Use small values for `WalGroupCommitLingerMs` first. A large value can add avoidable latency.
 - Do not use `syncWrites: false` in place of these settings in production. That setting changes the crash durability.

@@ -13,85 +13,25 @@ If you are new to Raft, read "replicated state machine" as "the same sequence of
   title="An application proposes changes to Node 1, the leader of the Raft group for partition P. The leader replicates each log entry to the followers Node 2 and Node 3."
 />
 
-## Why Raft Exists
+## One Leader, One Order
 
-Raft solves a specific problem: several machines need to agree on what happened, in what order, even when some machines are slow, disconnected, or restarted.
-
-Without a consensus protocol, two nodes can both believe they are allowed to make the next decision. That can create conflicting state. Raft avoids this by electing one leader per partition and requiring a majority of nodes to accept each committed entry.
+Several machines must agree on what happened, and in what order, even when some machines are slow, disconnected, or restarted. Without consensus, two nodes can both believe that they make the next decision, and their state conflicts. Raft elects one leader per partition, and a majority of the voters that host the partition must accept each committed entry.
 
 ## Leader Election
 
-Followers monitor leader heartbeats. When a heartbeat is not received within the configured election window, a follower does not jump straight into a real election anymore.
+Followers monitor leader heartbeats. When no heartbeat arrives within the election timeout, a follower does not start a real election right away.
 
 Kommander first runs a pre-vote round. In that round, the follower asks peers whether they would support an election for `currentTerm + 1` without actually incrementing the term or recording a real vote yet. Only if that pre-vote reaches quorum does the node become a candidate, increment the term, and request real votes.
 
 This reduces disruption from stale or partitioned nodes. A node that is isolated, behind on logs, or cut off from quorum can fail pre-vote without forcing the rest of the cluster into unnecessary term churn.
 
-```mermaid
-stateDiagram-v2
-    [*] --> Follower
-    Follower --> PreVote: Election timeout, no leader heartbeat
-    PreVote --> Follower: No pre-vote quorum or leader heard
-    PreVote --> Candidate: Pre-vote quorum
-    Candidate --> Leader: Vote quorum
-    Candidate --> Follower: Voting timeout or higher term
-    Leader --> Follower: Higher term seen
-    note right of PreVote
-        Asks peers about currentTerm + 1.
-        Term and vote state do not change.
-    end note
-    note right of Candidate
-        Increments the term and
-        votes for itself.
-    end note
-```
-
-The messages of one successful election look like this:
-
-```mermaid
-sequenceDiagram
-    participant A as Node A (follower)
-    participant B as Node B
-    participant C as Node C
-    Note over A: Election timeout expires
-    A->>B: RequestVotes (PreVote, term + 1)
-    A->>C: RequestVotes (PreVote, term + 1)
-    B-->>A: Pre-vote granted
-    Note over A: Pre-vote quorum. Become candidate, term + 1, vote for self
-    A->>B: RequestVotes (term)
-    A->>C: RequestVotes (term)
-    B-->>A: Vote granted
-    Note over A: Vote quorum. Leader for the term
-    A->>B: Heartbeat (AppendLogs)
-    A->>C: Heartbeat (AppendLogs)
-```
-
 A term is an election era. When a new election happens, the term increases. Terms help nodes reject stale messages from old leaders.
+
+[Leader Election Internals](../internals/leader-election.md) shows the state transitions and the messages of one election.
 
 ## Log Replication
 
-The partition leader accepts proposals, assigns log indexes, writes the proposal to its WAL, and sends append-log requests to followers. Once quorum acknowledges the proposal, the leader can commit it and notify followers.
-
-```mermaid
-sequenceDiagram
-    participant App as Application
-    participant L as Partition leader
-    participant W as Leader WAL
-    participant F as Followers
-    App->>L: ReplicateLogs
-    Note over L: Assign log index and term
-    par FanOutBeforeLocalWrite (default)
-        L->>W: Write proposed entry
-        W-->>L: Durable
-    and
-        L->>F: AppendLogs
-        F-->>L: Acknowledge (quorum)
-    end
-    Note over L: Commit after local write and quorum
-    L-)F: Commit notification
-    L-->>App: Proposal committed
-    Note over L,F: Each replica delivers the entry to OnReplicationReceived
-```
+The partition leader accepts proposals, assigns log indexes, writes the proposal to its write-ahead log (WAL), and sends append-log requests to followers. By default the write and the sends overlap. Once the leader's own write is done and a quorum has acknowledged the proposal, the leader can commit it and notify followers. [Write Flow](./overview.md#write-flow) shows the messages.
 
 The log index is the committed position of an entry in the partition's ordered history. If two nodes have committed entry `25`, they should agree on the earlier committed entries that led there.
 
@@ -103,13 +43,13 @@ Several edge cases are handled inside the Raft runtime so application code can s
 
 - Higher-term votes and append acknowledgements fence old leaders quickly, so a node that learns about a newer term steps down instead of continuing to publish stale leadership.
 - Pipelined commits are applied in log order on the leader, even when a later proposal reaches quorum before an earlier one.
-- Prior-term entries inherited by a newly elected leader are drained through the promotion barrier before leadership is published to applications.
+- Prior-term entries inherited by a newly elected leader are drained through the promotion barrier, a no-op entry from the new term that must commit first, before leadership is published to applications.
 - Unresolved proposed WAL entries are retried or repaired through the Raft/backfill path instead of leaving followers with holes.
 - The hybrid logical clock allocates unique proposal timestamps under concurrent callers, preserving a stable ordering key for tickets and diagnostics.
 
 ## Idle Partitions
 
-When partition quiescence is enabled, an idle partition can stop sending per-partition heartbeats after `QuiesceAfter`. The leader sends a quiesce marker, followers stay quiet while SWIM reports the leader node as alive, and any real write wakes the partition. See [Partition Quiescence](../guides/partition-quiescence.md).
+When partition quiescence is enabled, an idle partition can stop sending per-partition heartbeats after `QuiesceAfter`. The leader sends a quiesce marker, followers stay quiet while SWIM, the node-level failure detector, reports the leader node as alive, and any real write wakes the partition. See [Partition Quiescence](../guides/partition-quiescence.md).
 
 ## State Machine Integration
 
@@ -117,9 +57,9 @@ Kommander does not own your domain state. Your application applies committed log
 
 ## Runtime Model
 
-Current Kommander releases use explicit partition executors instead of an actor runtime. Each partition has a serial execution boundary that owns its Raft state. Timer, transport, client, and WAL-completion work is converted into partition operations and processed in order by that partition owner.
+Each partition has a serial execution boundary, its partition executor, that owns its Raft state. Timer, transport, client, and WAL-completion work is converted into partition operations and processed in order by that partition owner.
 
-Synchronous RocksDB and SQLite work is moved behind fair schedulers. `ReadScheduler` handles partition-tagged WAL reads, and `WalScheduler` handles partition-tagged WAL writes. This keeps blocking storage calls off the partition execution path while preserving per-partition ordering and fairness across partitions.
+Synchronous RocksDB and SQLite work is moved behind fair schedulers. `FairReadScheduler` handles partition-tagged WAL reads, and `FairWalScheduler` handles partition-tagged WAL writes. This keeps blocking storage calls off the partition execution path while preserving per-partition ordering and fairness across partitions.
 
 ## Raft Literature
 

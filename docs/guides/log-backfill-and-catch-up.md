@@ -1,10 +1,8 @@
 # Log Backfill And Catch-Up
 
-Backfill brings a node that fell behind back up to date, with no manual copy of data. It also lets a new learner catch up before it becomes a voter.
+Backfill brings a node that fell behind back up to date, with no manual copy of data and no gaps in its log. It also lets a new learner catch up before it becomes a voter.
 
 Backfill is automatic and on by default (`BackfillEnabled = true`). You do not call it, and you usually do not tune it. Read this page when a follower or a new learner stays behind the leader, when a join takes a long time, or before you change the backfill settings. If compaction already removed the entries that a follower needs, backfill cannot help. Kommander then uses [Snapshot Installation](../operations/snapshot-installation.md).
-
-Backfill is how a leader catches a lagging follower up without creating gaps in the follower's log.
 
 Followers can fall behind when they are slow, paused, briefly disconnected, or newly joined as learners. Normal live replication handles small delays. Backfill handles larger gaps.
 
@@ -14,11 +12,16 @@ A follower log must stay contiguous and consistent with the leader.
 
 If the leader has committed entries `1..10` and a follower only has `1..3`, the leader cannot simply send entry `10`. That would leave a hole from `4..9`.
 
+Two terms appear throughout this page:
+
+- **Anchor:** the log position that a batch attaches to. The leader names the entry just before the batch, and the follower checks that it holds that entry.
+- **Frontier:** how far along the log a follower has progressed.
+
 Backfill fills the missing range in bounded chunks:
 
 1. the leader detects that a follower is behind
 2. it reads a slice of missing committed entries from its WAL
-3. it sends that slice with a log-matching anchor
+3. it sends that slice with an anchor
 4. the follower accepts only if the anchor matches
 5. the process repeats until the follower is close enough for normal live replication.
 
@@ -65,7 +68,7 @@ When a follower is behind the leader's committed index by more than:
 
 the leader starts sending bounded backfill rounds.
 
-`BackfillThreshold` is not a disable switch. It controls the actively-behind trigger, but idle-tail and crash-restart repair paths can still need backfill. Set `BackfillEnabled = false` only when a deployment intentionally does not want Kommander to catch lagging followers up through log shipping or snapshot fallback.
+`BackfillThreshold` is not a disable switch. It controls the actively-behind trigger, but a follower with a small gap after writes stop, or one that lost entries in a crash, can still need backfill. Set `BackfillEnabled = false` only when a deployment intentionally does not want Kommander to catch lagging followers up through log shipping or snapshot fallback.
 
 You can inspect observed follower lag with:
 
@@ -101,11 +104,9 @@ IReadOnlyList<RaftBackfillStatus> statuses =
 An entry means the leader cannot safely send an anchored batch to that follower because no committed entry exists at the follower's anchor. `AnchorIndex`, `FirstAvailableIndex`, and `LastCheckpoint` help separate two cases:
 
 - the anchor sits in an unresolved proposed range that must be repaired before backfill can continue
-- the anchor is below the compaction floor and the follower needs snapshot installation.
+- compaction removed the follower's next needed entry, and the follower needs snapshot installation.
 
 This is diagnostic only. It is a point-in-time leader-side view and should not be used as a correctness gate.
-
-Source-level diagnostic views can also show the last backfill decision a leader made about each peer. `RaftPeerReplicationView.LastBackfillDecision` records the inputs of the decision, including whether the leader knew the peer frontier, the computed gap, whether idle-tail or crash-regression repair was active, whether live replication was quiet, and whether backfill was enabled. This distinguishes "the leader decided no repair was needed" from "the leader has not made a decision since the peer reported."
 
 ## Anchored Backfill
 
@@ -165,7 +166,7 @@ Backfill can only send entries that the leader still has.
 
 Automatic compaction removes older log history below committed checkpoints. That creates a compaction floor: the earliest retained log index.
 
-If a follower asks for entries below the floor but the leader's retained log still covers the needed range, Kommander keeps repairing from the log. It does not install a snapshot just because the follower's reported anchor is old. Snapshot rescue starts only when the leader cannot produce the committed entries that would make the follower contiguous.
+An anchor below the floor does not by itself need a snapshot. If the follower's next needed entry is still retained, the leader ships from there, even though compaction removed the entry under it. If the follower's latest report shows that a refused anchor was only out of date, the leader anchors at the newer position in the next round. Snapshot rescue starts only when the leader cannot produce the committed entries that would make the follower contiguous.
 
 If a follower needs entries that the leader no longer has, the runtime falls through to snapshot installation when the relevant transfer hook is registered. If snapshot transfer cannot proceed or keeps failing, inspect `GetSnapshotStatuses(partitionId)`.
 
@@ -220,11 +221,20 @@ raft.SetCandidacyWithheld(partitionId, withheld: true);
 
 RaftOperationStatus status =
     await raft.RequestReseedAsync(partitionId, cancellationToken);
+
+if (status != RaftOperationStatus.Success)
+{
+    // NodeIsNotLeader: this node leads the partition. It must give up leadership first.
+    // Errored: no leader is known, or this node does not host the partition.
+    logger.LogWarning("Reseed of partition {Partition} not requested: {Status}", partitionId, status);
+}
 ```
+
+`Success` means that Kommander sent the request and holds applies. It does not mean that the snapshot arrived. Register `IRaftPartitionStateTransfer` on every node, and watch its `ImportPartitionState` to see the install.
 
 `RequestReseedAsync` is called on the replica that needs repair. The replica immediately holds committed application delivery for that partition and asks the leader to commit a fresh checkpoint newer than the request. The leader then sends a forced snapshot. The receiver imports that snapshot even when its WAL boundary already appears to cover the requested index, because the purpose is to repair application state rather than only fill missing Raft log entries.
 
-`SetCandidacyWithheld` is the companion safety switch. While candidacy is withheld, the replica keeps voting, replicating, acknowledging, and applying once reseed completes, but it does not campaign and it ignores leadership-transfer suggestions targeted at it. Release the flag after the application confirms that the imported state is healthy:
+`SetCandidacyWithheld` is the companion safety switch. While candidacy is withheld, the replica keeps voting, replicating, acknowledging, and applying once reseed completes, but it does not campaign and it ignores leadership-transfer suggestions targeted at it. The flag is in memory and per node, so it resets at a restart. It does not step down a replica that already leads. Release the flag after the application confirms that the imported state is healthy:
 
 ```csharp
 raft.SetCandidacyWithheld(partitionId, withheld: false);

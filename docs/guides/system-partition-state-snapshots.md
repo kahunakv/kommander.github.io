@@ -14,13 +14,11 @@ An application can also replicate its own small cluster-wide control state on pa
 - routing metadata
 - a compact control-plane map of the application.
 
-Compaction is the difficulty. The application entries on partition `0` can be deltas. A node that falls behind then needs a repair path for the whole state. This is true after the compaction of the old deltas. Kommander gives that repair path through `IRaftSystemStateTransfer`.
+Deltas cause a problem after compaction. A node that falls behind cannot rebuild the whole state from the remaining deltas, because compaction removed the old ones. `IRaftSystemStateTransfer` gives that node a repair path.
 
-## The Problem That This Solves
+## Cost Of Full-State Writes
 
-The simplest pattern that is safe for compaction writes the full application control state at each change.
-
-That pattern works. It also becomes expensive:
+Without this feature, the pattern that is safe for compaction writes the full control state of the application at each change. That pattern is correct, but it is expensive:
 
 - Each small change replicates the whole state.
 - The WAL writes grow with the total size of the state. The WAL is the write-ahead log.
@@ -61,7 +59,7 @@ The safe delta pattern has five parts:
 2. Register it on every node.
 3. Replicate the deltas to partition `0` under your own log type.
 4. Persist a local application snapshot at intervals. Record the committed index of that snapshot.
-5. Call `SetMinRetainIndex(0, snapshotIndex + 1)` after the local snapshot is durable.
+5. Report that index through `ApplicationDurabilityProvider`, so that compaction and restart replay keep the deltas above it.
 
 ## Implement The Transfer
 
@@ -101,6 +99,8 @@ public sealed class ControlStateTransfer : IRaftSystemStateTransfer
 
 `ImportPartitionState` must be atomic. The process can crash, or the import can fail in the middle. The old state must stay usable. Kommander can then retry.
 
+The import receives only the stream. Write `upToIndex` into the stream that you export, and have the import save it as your durable snapshot index in the same atomic write. If that index stays below the imported state, the next restart can find it below the compaction floor. The node then refuses to replay deltas to your application and asks the leader for another snapshot.
+
 ## Register On Every Node
 
 The registration is local process state. Kommander does not replicate it.
@@ -115,7 +115,7 @@ raft.RegisterSystemStateTransfer(
 
 Pass `null` to clear the registration.
 
-This method is separate from `RegisterStateMachineTransfer`. That other method moves the data of a user partition during a split or a merge. One node can register both.
+This method is separate from `RegisterStateMachineTransfer`. That other method moves the data of a user partition during a split. One node can register both.
 
 ## Replicate The Deltas On Partition 0
 
@@ -143,20 +143,50 @@ Never use `_RaftSystem` as the log type. Kommander reserves it for its own parti
 
 Your application can keep its own local snapshot. Record the committed index inside that snapshot.
 
+Without a provider, restart replay starts at the last checkpoint on partition `0`. A checkpoint above your snapshot index means that the deltas between the two are never delivered again, and the node does not know that it lost them. The provider moves the replay down to your snapshot index:
+
+```csharp
+public sealed class ControlStateDurability : IApplicationDurabilityProvider
+{
+    private readonly ControlStateStore store;
+
+    public ControlStateDurability(ControlStateStore store)
+    {
+        this.store = store;
+    }
+
+    public long GetDurablyAppliedIndex(int partitionId)
+    {
+        // -1 means "no opinion": user partitions stay anchored at their checkpoints.
+        if (partitionId != 0)
+            return -1;
+
+        // Read this from durable storage. Return 0 when no snapshot exists yet.
+        return store.ReadDurableSnapshotIndex();
+    }
+}
+
+RaftConfiguration configuration = new()
+{
+    ApplicationDurabilityProvider = new ControlStateDurability(controlStateStore)
+};
+```
+
+:::warning ApplicationDurabilityProvider is a safety option
+The value must never be higher than what your storage holds durably. A value that is too high lets compaction remove deltas you still need, and restart replay skips them. A value that is too low is safe, because Kommander only delivers some entries again.
+:::
+
 At startup, do these steps:
 
 1. Load the local application snapshot.
 2. Remember its committed index. This example calls it `snapshotIndex`.
-3. Call `SetMinRetainIndex(0, snapshotIndex + 1)`.
-4. Let Kommander replay the retained logs through `OnLogRestored`.
-5. Apply only the restored logs with `log.Id > snapshotIndex`.
+3. Let Kommander replay the deltas above the floor through `OnLogRestored`. It reads the floor from your provider first.
+4. Apply only the restored logs with `log.Id > snapshotIndex`.
 
 Example:
 
 ```csharp
 long snapshotIndex = await controlStateStore.LoadLocalSnapshot(ct);
-
-raft.SetMinRetainIndex(0, snapshotIndex + 1);
 
 raft.OnLogRestored += async (partitionId, log) =>
 {
@@ -170,40 +200,28 @@ raft.OnLogRestored += async (partitionId, log) =>
 };
 ```
 
-The `log.Id > snapshotIndex` check prevents a second application of a delta. Your local snapshot already contains that delta.
+The `log.Id > snapshotIndex` check prevents a second application of a delta, for example when the provider's value lags behind your snapshot. Your local snapshot already contains that delta.
 
 ## Retain Floor
 
-`SetMinRetainIndex(partitionId, index)` protects a WAL tail from compaction.
-
-For the delta state on partition `0`, call it after your local snapshot is durable:
-
-```csharp
-raft.SetMinRetainIndex(0, snapshotIndex + 1);
-```
-
-This call tells compaction to keep the entries at the first delta outside your local snapshot, and above it.
+On partition `0`, the floor that protects your deltas comes from `ApplicationDurabilityProvider`. When the provider returns `snapshotIndex`, compaction keeps `snapshotIndex + 1` and above: the first delta outside your local snapshot, and everything after it.
 
 The important details are:
 
-- The retain floor is in memory.
-- It resets at a process restart.
-- Call it again after you load your local snapshot.
-- A value of `0` or a negative value gives no protection.
-- The effective compaction boundary is the lower of the checkpoint and the retain floor.
+- Kommander reads the provider at restart and at each compaction pass, so nothing needs to be set again after a restart.
+- `-1` gives no protection. `0` protects everything, so compaction removes nothing until you report a snapshot.
+- The effective compaction boundary is the lowest of the checkpoint, this floor, any `SetMinRetainIndex` floor or retention hold, and the hold for a lagging replica.
+- Kommander also skips delivery of application entries at or below the floor at restart. Its own `_RaftSystem` entries still replay.
 
-For temporary work, use `AcquireRetentionHold`. Do not overwrite the single retain floor:
+For temporary work such as a backup copy, use `AcquireRetentionHold(0, index)`. It keeps the deltas until you dispose the handle:
 
 ```csharp
-using IDisposable hold = raft.AcquireRetentionHold(
-    partitionId: 0,
-    index: snapshotIndex + 1
-);
+using IDisposable hold = raft.AcquireRetentionHold(partitionId: 0, index: snapshotIndex + 1);
 
-await exporter.CopyUnsnapshottedDeltas(cancellationToken);
+await backup.CopyRetainedTailAsync(cancellationToken);
 ```
 
-Several holds compose safely. Kommander retains down to the lowest index of the active holds. The disposal of one handle releases that hold only. A hold is in memory, in the same way as `SetMinRetainIndex`. You must acquire it again after a restart.
+`AcquireRetentionHold` and `SetMinRetainIndex` hold back compaction only. They are in memory, they reset at restart, and they do not change where restart replay starts. Use `ApplicationDurabilityProvider` for restart replay. See [Checkpoints And Compaction](../operations/checkpoints-and-compaction.md).
 
 ## Repair Below The Floor
 
@@ -250,7 +268,7 @@ That install path is important, because it serializes these steps:
 - the durable `CommittedCheckpoint` boundary
 - the update of the commit frontier and the apply frontier, which lets the backfill continue after the snapshot.
 
-The import method must be idempotent for the same `(partitionId, snapshotIndex, lastIncludedTerm)`. The import can succeed while the WAL checkpoint boundary write fails. The leader then receives a failure. It retries the same snapshot.
+The import method must be idempotent for a repeat of the same snapshot. The import can succeed while the WAL checkpoint boundary write fails. The leader then receives a failure. It retries the same snapshot. The import receives only the stream, so use the `upToIndex` that you wrote into the stream to detect a repeat.
 
 These settings control the buffer for a snapshot receive:
 
@@ -261,7 +279,7 @@ These settings control the buffer for a snapshot receive:
 | `SnapshotMaxPendingBytes` | `512 MiB` | The maximum bytes in the buffer across the active sessions and the completed buffers in their install. |
 | `AllowLegacySnapshotSenders` | `false` | A compatibility switch for an older peer. That peer does not send the leader metadata and the boundary metadata of a snapshot. |
 
-Keep `AllowLegacySnapshotSenders` disabled in a normal cluster. Enable it for a controlled rolling compatibility window only.
+`AllowLegacySnapshotSenders` is a safety option. A wrong value can break a Raft safety guarantee, because the receiver accepts a snapshot without the metadata that it uses to validate the leader and the boundary. Keep it disabled in a normal cluster. Enable it for a controlled rolling compatibility window only.
 
 ## Checkpoints And Compaction
 
@@ -273,7 +291,7 @@ For the delta state on partition `0`:
 await raft.ReplicateCheckpoint(0, cancellationToken);
 ```
 
-The checkpoint says that the old history can be removable. The retain floor says how far the compaction can go. The compaction must not delete a delta that your local snapshot still needs for an offline replay.
+The checkpoint says that the old history can be removable. The floor from your provider says how far the compaction can go, and it keeps the deltas that your local snapshot still needs for an offline replay. Without a provider, compaction and restart replay both follow the checkpoint alone.
 
 ## Testing Checklist
 
@@ -281,8 +299,7 @@ These tests are useful for an application integration:
 
 - Replicate a delta. Assert that `RaftReplicationResult.LogIndex` matches the `RaftLog.Id` value in the callback.
 - Persist a local snapshot. Restart. Apply only the restored logs above the snapshot index.
-- Call `SetMinRetainIndex(0, snapshotIndex + 1)`. Verify that the compaction keeps the tail outside the snapshot.
-- Acquire several retention holds. Verify that the release of one hold keeps the protected tail of another consumer.
+- Configure `ApplicationDurabilityProvider` and replicate a checkpoint above the snapshot index. Run compaction, restart, and verify that the deltas above the snapshot index are delivered through `OnLogRestored`.
 - Drive a follower below the compaction floor. Assert that Kommander calls `ImportPartitionState`.
 - Verify that no application write uses `_RaftSystem`.
 

@@ -1,12 +1,12 @@
 # Partitioned Metadata
 
-Use Kommander to build metadata services where each tenant, resource, or namespace maps to a Raft partition.
+Use Kommander to build metadata services where each tenant, resource, or namespace key routes to a Raft partition.
 
 In this recipe, "metadata" means small control-plane data your service uses to make decisions: where a resource lives, who owns it, how traffic is routed, or which node should serve it.
 
 ## Problem
 
-Metadata services often need stronger ordering than a cache but more control than a general database abstraction:
+Metadata services keep small records that every node must see in the same order:
 
 - tenant placement
 - resource ownership
@@ -14,7 +14,7 @@ Metadata services often need stronger ordering than a cache but more control tha
 - shard maps
 - routing tables.
 
-The data model is application-specific, but updates still need to be ordered and replicated.
+Your application defines the data model. Kommander orders and replicates the updates.
 
 ## When This Is a Good Fit
 
@@ -34,7 +34,7 @@ record AssignResource(string TenantId, string ResourceId, string Node);
 string key = $"tenants/{tenantId}/resources/{resourceId}";
 int partitionId = raft.GetPartitionKey(key);
 
-await raft.ReplicateLogs(
+RaftReplicationResult result = await raft.ReplicateLogs(
     partitionId,
     "AssignResource",
     JsonSerializer.SerializeToUtf8Bytes(new AssignResource(
@@ -44,6 +44,10 @@ await raft.ReplicateLogs(
     )),
     cancellationToken: cancellationToken
 );
+
+// ProposalTimeout and ProposalOutcomeUnknown can still commit: read before you retry.
+if (!result.Success)
+    return;
 ```
 
 `GetPartitionKey` hashes the part of the key before the final `/`, so every resource of one tenant routes to the same partition:
@@ -57,24 +61,37 @@ flowchart LR
     H2 --> PB["Partition B leader, may differ from A"]:::leader
     PA --> MA[("metadataProjection on each replica")]
     PB --> MB[("metadataProjection on each replica")]
-    classDef leader fill:#008f63,color:#ffffff,stroke:#04241b
 ```
 
 ## Applying State
 
 Each node applies committed commands to its own metadata projection.
 
-A projection is your application's local read model. It might be a dictionary, a database table, or a set of indexes optimized for reads. The important part is that it can be rebuilt from committed logs.
+A projection is your application's local read model. It might be a dictionary, a database table, or a set of indexes optimized for reads. Keep it in durable storage if you write checkpoints, because a restart redelivers only the entries after the last checkpoint.
 
 ```csharp
 raft.OnReplicationReceived += (partitionId, log) =>
 {
-    if (log.Type == "AssignResource")
+    if (log.LogType == "AssignResource")
         metadataProjection.ApplyAssignment(log.LogData!);
 
     return Task.FromResult(true);
 };
 ```
+
+## Reading State
+
+A replica applies a command some time after it commits, and `AmILeader` reports only what the node believes. A plain read of the local projection is fast, but it can be stale. When a read must see every committed write, confirm first:
+
+```csharp
+// On the leader. A read after a true result is linearizable.
+if (!await raft.ConfirmLeadershipAsync(partitionId, cancellationToken))
+    return; // Retry, or redirect to the leader.
+
+string? node = metadataProjection.Lookup(tenantId, resourceId);
+```
+
+On a follower, `ConfirmLocalApplicationAsync` returns `true` when the local projection covers everything committed before the call.
 
 ## What Your Application Owns
 
@@ -84,5 +101,5 @@ Kommander gives you ordered metadata updates. Your application owns the metadata
 
 - Use `GetPartitionKey` when related keys share a prefix before the final `/`.
 - Use `GetPrefixPartitionKey` when the whole routing key should be hashed.
-- Keep projections rebuildable from `OnLogRestored`.
+- Apply what `OnLogRestored` redelivers on top of your durable projection.
 - If you need query indexes, build them in your application state machine.

@@ -2,13 +2,13 @@
 
 Use the tools on this page when you suspect that storage limits your cluster, or when you must prove that a WAL change helps. The WAL is the write-ahead log. A write commits only after a quorum of replicas stores it in their WAL, so slow disks make slow writes.
 
-The metrics and methods on this page answer these questions:
+Use the metrics and methods on this page to check:
 
-- Does the WAL scheduler combine many writes into few storage calls?
-- Is the disk on one node slow or stalled?
-- Does a leader give up leadership because its own disk does not answer?
-- How many log entries does a partition keep, and how many can compaction remove?
-- Does the RocksDB WAL share its memory budget correctly with your own RocksDB database?
+- whether the WAL scheduler combines many writes into few storage calls
+- whether the disk on one node is slow or stalled
+- whether a leader gives up leadership because its own disk does not answer
+- how many log entries a partition keeps, and how many compaction can remove
+- whether the RocksDB WAL shares its memory budget correctly with your own RocksDB database.
 
 The page also describes `syncWrites: false`, a switch that makes writes faster in tests and benchmarks. It is not safe for production.
 
@@ -29,11 +29,18 @@ The WAL scheduler reports its batches through these metrics:
 
 Under load, a healthy batch pattern usually shows a rise in `raft.wal.operations_total` that is faster than the rise in `raft.wal.batches_total`. That pattern means that the scheduler amortizes several WAL operations into fewer storage calls.
 
-The scheduler also keeps internal counters. They are useful when you validate the WAL durability tuning:
+The scheduler also keeps counters that are useful when you validate the WAL durability tuning. They are not meter instruments, and `IRaftWalScheduler` does not expose them, so cast to `FairWalScheduler` to read them:
 
-- `TotalBatchesWritten`
-- `TotalSyncBatchesWritten`
-- `TotalPartitionsBatched`
+```csharp
+using Kommander.WAL.IO;
+
+if (raft.WalScheduler is FairWalScheduler scheduler)
+{
+    long writes = scheduler.TotalBatchesWritten;
+    long syncedWrites = scheduler.TotalSyncBatchesWritten;
+    long partitions = scheduler.TotalPartitionsBatched;
+}
+```
 
 `TotalSyncBatchesWritten` is the most direct signal for the single-fsync fast path. An fsync is a durable flush to disk. With `WalSingleFsyncCommit` disabled, a committed write usually causes sync work for the proposal and sync work for the commit. With the setting enabled, the scheduler can write a batch with committed markers only. That batch needs no sync of its own.
 
@@ -43,9 +50,9 @@ The scheduler also keeps internal counters. They are useful when you validate th
 
 `raft.wal.write_duration_ms` records how long each group WAL write spent inside the storage engine. `raft.wal.oldest_pending_write_age_ms` reports the age of the oldest accepted WAL operation per partition that has not completed yet. When the age keeps rising, the disk or storage engine is not answering, even if the node is still sending heartbeats.
 
-On a leader, `WalStallStepDownTimeout` turns that local durable-write stall into a leadership decision. When the oldest pending local WAL write exceeds the timeout, the leader steps down, fails waiting proposals so callers can re-route, and refuses to campaign again until its own write completes. `raft.leader.wal_stall_step_downs_total` counts those demotions.
+On a leader, `WalStallStepDownTimeout` (default `3 s`, `0` disables it) turns that local durable-write stall into a leadership decision. When the oldest pending local WAL write exceeds the timeout, the leader steps down, fails waiting proposals so callers can re-route, and refuses to campaign again until its own write completes. `raft.leader.wal_stall_step_downs_total` counts those demotions.
 
-`WalStallWarnThreshold` controls warning logs and peer protection. Followers include their oldest pending WAL write age in append acknowledgements. While a peer reports a stall at or above that threshold, the leader pauses entry-carrying backfill and does not start snapshot transfer to that peer; neither can complete on a stalled disk. The leader also holds WAL retention at the peer's reported durable frontier within `CompactionLiveReplicaLagBudget`, so the follower can catch up from the log when its disk answers.
+`WalStallWarnThreshold` (default `500 ms`) controls warning logs and peer protection. Followers include their oldest pending WAL write age in append acknowledgements. While a peer reports a stall at or above that threshold, the leader pauses entry-carrying backfill and does not start snapshot transfer to that peer; neither can complete on a stalled disk. The leader also holds WAL retention at the peer's reported durable frontier within `CompactionLiveReplicaLagBudget`, so the follower can catch up from the log when its disk answers.
 
 ```mermaid
 flowchart TD
@@ -88,22 +95,13 @@ This setting can improve the throughput in CI, in a benchmark, and in some local
 
 ## Durability Tradeoff
 
-With `syncWrites: false`, a process crash or a machine crash can lose an acknowledged write. Use the setting only when crash durability is not part of your validation.
+With `syncWrites: false`, an operating-system crash or a power loss can lose an acknowledged write. A process crash alone leaves the write with the operating system, so that is not the risk this setting adds. Do not use it in production. Use it only when machine-crash durability is not part of your validation.
 
 For a production latency change that keeps quorum durability, prefer [WAL Commit Durability](./wal-commit-durability.md). Use the `WalSingleFsyncCommit` setting and the `WalGroupCommitLingerMs` setting. Do not disable the synchronous writes.
 
 ## Shared RocksDB Memory Checks
 
-A host can pass `RocksDbSharedResources` to `RocksDbWAL`. Two resource counters then confirm the setup:
-
-- `RocksDbSharedResources.MemtableMemoryUsage`
-- `RocksDbSharedResources.BlockCache.GetUsage()`
-
-`MemtableMemoryUsage` is the clearer signal for the write path. It must rise when any database that shares the write-buffer manager writes data.
-
-`BlockCache.GetUsage()` applies to the read path. In a pure append workload, it can stay almost constant until reads fill the block cache.
-
-See [Shared RocksDB Memory](./shared-rocksdb-memory.md) for ownership guidance and size guidance.
+A host can pass `RocksDbSharedResources` to `RocksDbWAL`. [Shared RocksDB Memory](./shared-rocksdb-memory.md#observability) describes the two counters that confirm the setup, along with ownership guidance and size guidance.
 
 ## RocksDB WAL Health Gauges
 

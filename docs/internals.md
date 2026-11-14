@@ -1,6 +1,6 @@
 # Internals
 
-This section explains how Kommander works below the public API. It is meant for developers who want to understand the runtime before operating it, debugging it, or contributing to it.
+This section explains the runtime below the public API. Read it before you operate, debug, or contribute to Kommander.
 
 Kommander is organized around one core rule:
 
@@ -8,20 +8,26 @@ Kommander is organized around one core rule:
 
 That rule is why the current implementation uses explicit partition executors, fair WAL schedulers, and a system coordinator instead of letting many threads update Raft state directly.
 
+## Where To Go Next
+
+| Read this | When you want to know |
+| --- | --- |
+| [Runtime](internals/runtime.md) | What `JoinCluster` starts, the order `LeaveCluster` stops it, and who owns which resource. |
+| [Scheduler Internals](internals/scheduler.md) | How a partition executor drains its work, and how WAL work is batched and kept fair. |
+| [Backpressure And Admission Control](internals/backpressure-and-admission-control.md) | What happens under overload and what your callers see. |
+| [WAL Internals](internals/wal.md) | How a node recovers after a restart, and the write paths for leaders and followers. |
+| [Leader Election Internals](internals/leader-election.md) | Why a node did or did not become leader. |
+| [Leadership Control](operations/leadership-control.md) | How to wait for a leader, confirm leadership, and move it in a test. |
+| [Log Backfill And Catch-Up](guides/log-backfill-and-catch-up.md) | How a follower that fell behind is repaired. |
+| [Transport Batching](operations/transport-batching.md) | How Raft messages share a transport request, and the limits on a batch. |
+| [Partitions And Splitting](internals/partitions-and-splitting.md) | How a key maps to a partition, and what a split does. |
+| [Compaction Internals](internals/compaction.md) | Why the WAL is growing, and what compaction can remove. |
+| [Metrics And Diagnostics](internals/metrics-and-diagnostics.md) | What the runtime reports. |
+| [Testing](operations/testing.md) and [Deterministic Testing](operations/deterministic-testing.md) | How to run the test suite and replay a failing simulation. |
+
 ## Main Components
 
-| Component | Role |
-| --- | --- |
-| `RaftManager` | Process-level coordinator. Owns discovery, communication, partitions, schedulers, timers, and the system coordinator. |
-| `RaftPartition` | Public-facing wrapper for one partition. Converts API calls and transport messages into executor operations. |
-| `RaftPartitionExecutor` | Single-threaded owner of one partition's state transitions. |
-| `RaftPartitionStateMachine` | Holds Raft state for a partition: role, term, votes, proposals, commit tracking, and leader expectations. |
-| `RaftWriteAhead` | WAL facade for recovery, propose, commit, rollback, follower append, checkpoint, and compaction work. |
-| `FairReadScheduler` | Runs synchronous WAL reads on fair, partition-aware worker queues. |
-| `FairWalScheduler` | Runs synchronous WAL writes on fair, partition-aware worker queues. |
-| `RaftTimerService` | Periodically injects leadership, heartbeat, discovery, and maintenance work. |
-| `RaftTransportDispatcher` | Sends outbound protocol responses without mutating partition state directly. |
-| `RaftSystemCoordinator` | Serializes system partition configuration changes, including partition range initialization and splits. |
+The component table is in [Main Components](architecture/overview.md#main-components) of the Architecture Overview.
 
 ## Request Flow
 
@@ -31,12 +37,13 @@ A typical application write follows this path:
 2. `RaftManager` finds the target `RaftPartition`.
 3. `RaftPartition` checks that the local node is the partition leader.
 4. The partition posts a client operation to `RaftPartitionExecutor`.
-5. `RaftPartitionStateMachine` creates a proposal and asks `RaftWriteAhead` to persist it.
-6. `FairWalScheduler` writes to the configured `IWAL` adapter.
-7. The WAL completion is posted back to the same partition executor.
-8. The leader sends append-log messages to followers.
-9. After quorum completion, the proposal is committed or left for manual commit depending on `autoCommit`.
-10. Committed entries reach the application through `OnReplicationReceived`.
+5. `RaftPartitionStateMachine` creates a proposal and asks `RaftWriteAhead` to queue the write on `FairWalScheduler`.
+6. By default (`FanOutBeforeLocalWrite = true`), the leader sends append-log messages to followers as soon as the write is queued, so the local write and the fan-out overlap.
+7. `FairWalScheduler` writes to the configured `IWAL` adapter, and the completion is posted back to the same partition executor.
+8. The proposal reaches quorum only when the leader's own write is done and enough followers have acknowledged. It is then committed or left for manual commit, depending on `autoCommit`.
+9. Committed entries reach the application through `OnReplicationReceived`.
+
+With `FanOutBeforeLocalWrite = false`, step 6 runs after step 7. Promotion barriers and checkpoints always use that serial order. See [Leader Write Path](internals/wal.md#leader-write-path).
 
 ```mermaid
 sequenceDiagram

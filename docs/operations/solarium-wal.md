@@ -1,14 +1,14 @@
 # Solarium WAL
 
-[Solarium.Kommander](https://solariumdb.github.io/docs/integrations/kommander/) provides `SolariumWAL`, an external durable implementation of Kommander's `IWAL` interface. You pass it to `RaftManager` in the same position as `RocksDbWAL`, `SqliteWAL`, or `InMemoryWAL`. Kommander itself does not need a fork or a storage-specific configuration flag.
+[SolariumDb.Kommander](https://solariumdb.github.io/docs/integrations/kommander/) provides `SolariumWAL`, an external durable implementation of Kommander's `IWAL` interface. You pass it to `RaftManager` in the same position as `RocksDbWAL`, `SqliteWAL`, or `InMemoryWAL`. Kommander itself does not need a fork or a storage-specific configuration flag.
 
 Solarium is useful when you want a durable WAL implemented in .NET without shipping the native RocksDB library. The integration preserves the Raft-facing behavior that Kommander expects, including log shards, commit and compaction frontiers, checkpoints, snapshot boundaries, hard state, and the HLC floor.
 
-`Solarium.Kommander` is maintained and versioned separately from Kommander. Check the [official integration guide](https://solariumdb.github.io/docs/integrations/kommander/) for the currently supported Kommander and .NET versions before upgrading either dependency.
+Solarium is pre-1.0 software, and its own guide warns that the on-disk format can still change. That matters for a durable WAL, so plan for a possible rebuild of a replica's WAL directory on an upgrade, and exercise upgrades in staging. `SolariumDb.Kommander` is maintained and versioned separately from Kommander, and each release is built against a specific Kommander version. Check the [official integration guide](https://solariumdb.github.io/docs/integrations/kommander/) for the current Solarium version and the supported Kommander and .NET versions before upgrading either dependency.
 
 ## Create The WAL
 
-Add the `Solarium.Kommander` project or package according to the official Solarium instructions, then construct `SolariumWAL` and pass it to the node:
+Add the `SolariumDb.Kommander` package according to the official Solarium instructions, then construct `SolariumWAL` and pass it to the node:
 
 ```csharp
 using Kommander;
@@ -107,6 +107,10 @@ After a write failure, Solarium prevents later database writes from proceeding b
 
 If the volume still rejects writes, such as when a disk is full, the adapter returns `RaftOperationStatus.Errored` and leaves the database closed or failed. Kommander's ordinary retry, WAL-stall detection, and leader step-down behavior remain responsible for the consensus-side response. Fix the storage condition rather than relying on repeated reopen attempts.
 
+Damage to the database files is different, because a reopen cannot repair it. On a corruption status, `SolariumWAL` fail-stops: it refuses every later write and never reopens. Kommander then moves the partitions to `EngineFailed`, and a leader steps down. A damaged open throws, so the node does not start. `raft.wal.engine_fail_stops_total` counts these events. For the repair, move the damaged directory aside and let the node rebuild from its peers.
+
+A log file that is cut after its fsync is also not a reopen case. A sync ledger beside the database detects the cut at open, and `raft.wal.lost_synced_writes_total` counts it. The WAL keeps taking writes, and Kommander quarantines the partitions until a leader reconciles them.
+
 ## Metrics
 
 Kommander's adapter-independent WAL metrics remain on the `Kommander` meter. These include scheduler batches, operations, queue depth, oldest pending write age, write duration, and compaction passes.
@@ -127,6 +131,7 @@ The Solarium meter publishes storage pressure and memory signals using the same 
 - block-cache usage and pinned bytes when a cache is configured
 - storage-engine WAL file bytes
 - database reopen outcomes
+- storage fail-stops (`raft.wal.engine_fail_stops_total`) and lost synced writes (`raft.wal.lost_synced_writes_total`)
 
 Listen to both meters when building dashboards. Otherwise the consensus and scheduler metrics will be present while the Solarium storage-engine signals are missing.
 

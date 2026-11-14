@@ -16,18 +16,18 @@ Kommander gives three advisory signals. The signals tell you if the replicated l
 
 These signals are measurements only. They do not split partitions. They do not take part in consensus.
 
-## Why Rate Is Not Enough
+## Rate Alone Hides Saturation
 
 Throughput can stay flat when the storage reaches its fsync limit. An fsync is a durable flush to disk. Two partitions can report the same `LogOpsPerSecond` at that limit. The first partition gets slightly more work than it can commit. The second partition gets much more work. The storage ceiling hides the difference between them.
 
 Saturation shows the difference:
 
 - A high rate with a low queue depth means that the partition is busy, but it keeps up.
-- A high rate with a constant queue depth means that work arrives faster than the WAL pipeline completes it.
+- A high rate with a queue depth that rises and stays above zero means that work arrives faster than the WAL pipeline completes it.
 - A high rate with an increased commit wait shows that writes wait longer for durability.
 - A low rate means that the partition is not hot now. This is true even if `CommitWaitMs` still holds an older high value.
 
-Require a high rate and constant saturation before a split. Do not split after one high rate sample.
+Require a high rate and sustained saturation before a split. Do not split after one high rate sample.
 
 ## Read The Signals
 
@@ -43,7 +43,7 @@ double commitWaitMs = raft.GetPartitionCommitWaitMs(partitionId);
 
 `GetPartitionLogOpsPerSecond` counts the leader-side `ReplicateLogs` path. It does not count follower `AppendLogs`, checkpoints, or maintenance work. It also does not count operations that stay out of the replicated log. Thus the rate helps you estimate the work that one more partition log can take.
 
-The rate is an exponentially weighted moving average (EWMA). Its half-life is approximately seven seconds. The rate answers to constant traffic. It does not treat a short spike as a permanent change.
+The rate is an exponentially weighted moving average (EWMA). Its half-life is approximately seven seconds. The rate answers to sustained traffic. It does not treat a short spike as a permanent change.
 
 `GetPartitionWalQueueDepth` gives an approximate snapshot of the pending or in-flight work in `FairWalScheduler`. `GetPartitionCommitWaitMs` gives an EWMA of the time from WAL enqueue to durable completion.
 
@@ -67,27 +67,36 @@ RaftConfiguration configuration = new()
 flowchart LR
   call(["GetPartitionLogOpsPerSecond and the other accessors"]) --> local{"Local node leads the partition?"}
   local -- yes --> inproc["In-process measurement"]
-  local -- no --> report{"Usable load report from the leader?"}
-  report -- yes --> gossip["Latest gossiped load report"]
-  report -- no --> zero["Returns 0"]
+  local -- no --> known{"Stored report from the known leader?"}
+  known -- "yes, it claims the partition" --> gossip["Value from that report, possibly stale"]
+  known -- "yes, it does not claim the partition" --> zero["Returns 0"]
+  known -- "no report, or no known leader" --> any{"Any stored report claims the partition?"}
+  any -- yes --> newest["Newest claim from any node, possibly stale"]
+  any -- no --> zero
 ```
 
-Remote values can lag behind reality. The lag is approximately `LeaderBalancerReportInterval` plus the gossip propagation time. The default report interval is five seconds. The rate is also smoothed. Therefore, act on a constant window. Do not expect immediate changes.
+Remote values can lag behind reality, and they can be stale without limit:
+
+- **Reports go out on the gossip timer.** Each node builds its report once per `GossipInterval`, `5 s` by default. `LeaderBalancerReportInterval` currently has no effect, because no code reads it.
+- **Reports are not forwarded.** A gossip message carries only the sender's own report, and it goes to `GossipFanout` random peers. If a node has more peers than `GossipFanout`, a given peer can miss that node's report for several rounds. When `GossipFanout` is at least the peer count, every round reaches every peer.
+- **The accessors do not check report age.** A node keeps the last report that it received from each endpoint, and only the system-partition leader evicts old ones, during a balance pass. So a dead leader's last nonzero value can stay visible on other nodes, while no leader is known or while the new leader's report has not arrived.
+
+The rate is also smoothed. Therefore, act on a sustained window, and do not expect immediate changes. For a decision that must use current values, read them on the node that leads the partition.
 
 ## Understand A Zero Result
 
-All accessors return `0` when the partition is unknown. They also return `0` when no usable report from its leader arrived. Therefore, `0` has two possible meanings:
+All accessors return `0` when no stored report claims the partition. They also return `0` when the known leader's report does not claim it. Therefore, `0` has two possible meanings:
 
 - The partition is truly idle.
 - The value is not available on this node yet.
 
-For an automatic split trigger, both meanings must cause no action. Do not read `0` as proof that the remote leader has no work.
+For an automatic split trigger, both meanings must cause no action. Do not read `0` as proof that the remote leader has no work. A nonzero remote value is not proof of current work either, because it can come from an old report.
 
 `CommitWaitMs` has one more caveat. After the writes stop, it holds its last estimate until another batch completes. Always use it together with `LogOpsPerSecond`. An old latency value must not make an idle partition look hot.
 
 ## Build A Conservative Split Trigger
 
-Use a constant condition. Do not use one crossing of a threshold.
+Use a sustained condition. Do not use one crossing of a threshold. Run the trigger on the node that leads the partition, where the accessors read in-process values. A trigger on another node can act on a dead leader's last report.
 
 ```csharp
 bool splitCandidate =
@@ -95,13 +104,13 @@ bool splitCandidate =
     raft.GetPartitionWalQueueDepth(partitionId) >= minimumWalDepth;
 ```
 
-Your application must test that condition across several samples. The samples must cover a minimum of one report-and-gossip window. Add a cooldown after a split. The cooldown gives the route changes and the new leadership time to become stable.
+Your application must test that condition across several samples. If the trigger reads remote values, the samples must cover several `GossipInterval` rounds. Add a cooldown after a split. The cooldown gives the route changes and the new leadership time to become stable.
 
 ```mermaid
 flowchart TD
   sample(["Sample the signals"]) --> hot{"LogOpsPerSecond and WalQueueDepth above thresholds?"}
   hot -- "no, or 0" --> sample
-  hot -- yes --> sustained{"Held across samples covering one report-and-gossip window?"}
+  hot -- yes --> sustained{"Held across several samples?"}
   sustained -- no --> sample
   sustained -- yes --> split["Split the partition"]
   split --> cooldown["Cooldown while routes and leadership settle"]

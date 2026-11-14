@@ -30,7 +30,7 @@ Kommander selects the snapshot kind from the partition and the registered transf
 
 | Snapshot kind | Used for | Required hook |
 | --- | --- | --- |
-| `Range` | The move of a user-partition range for a split or a merge. It is also the fallback for the catch-up of a user partition when `IRaftPartitionStateTransfer` is not registered. | `IRaftStateMachineTransfer` |
+| `Range` | The move of a user-partition range for a split or a merge. It is also the fallback for the catch-up of a user partition when `IRaftPartitionStateTransfer` is not registered. The fallback calls `ExportRange` with a boundless plan, so it works only if your `ExportRange` can serve a whole partition. | `IRaftStateMachineTransfer` |
 | `PartitionState` | The whole application state of a user partition, for the catch-up of a lagging replica. | `IRaftPartitionStateTransfer` |
 | `SystemState` | The whole application state on partition `0`. | `IRaftSystemStateTransfer` |
 
@@ -38,7 +38,7 @@ Partition `0` stays reserved for system-wide state. An application write there m
 
 ## Implement The Partition State Transfer
 
-Implement `IRaftPartitionStateTransfer` when your application keeps state for user partitions and the cluster compacts its WAL. This hook is the primary way to seed a replica under [replica placement](../guides/replica-placement.md). A new replica of a range whose WAL is already compacted can catch up only this way.
+Implement `IRaftPartitionStateTransfer` when your application keeps state for user partitions and the cluster compacts its WAL. This hook is the primary way to seed a replica under [replica placement](../guides/replica-placement.md). A new replica of a range whose WAL is already compacted catches up this way, or through the range fallback if your `ExportRange` can serve a whole partition.
 
 ```csharp
 public interface IRaftPartitionStateTransfer
@@ -93,7 +93,7 @@ The follower keeps the in-progress receive sessions bounded.
 | `SnapshotMaxPendingBytes` | `512 MiB` | The maximum total bytes that the active sessions and the sessions in install hold in a buffer. |
 | `SnapshotStagingDirectory` | `null` | A node-private directory for snapshot spill files. `null` keeps every receive session in memory. |
 | `SnapshotStagingMemoryBytes` | `64 MiB` | The resident staging budget when a spill directory is configured. `0` stages every session on disk. |
-| `AllowLegacySnapshotSenders` | `false` | Accepts snapshot senders that do not fill the leader fields and the boundary fields. Use it temporarily. |
+| `AllowLegacySnapshotSenders` | `false` | **Safety option.** Accepts snapshot senders that do not fill the leader fields and the boundary fields. See the warning below. |
 | `SnapshotTransferStepTimeout` | `2 min` | The maximum time an outbound export step, stream read, or chunk send may make no progress before Kommander fails that attempt and retries later. |
 | `SnapshotChunkAckTimeout` | `15 s` | The maximum time a sender waits for one chunk acknowledgement. This is also the transport deadline for the chunk request on supported transports. |
 | `SnapshotRescueMaxConsecutiveCycles` | `3` | Consecutive below-floor rescue cycles before the leader trips a convergence breaker for that follower. |
@@ -101,6 +101,10 @@ The follower keeps the in-progress receive sessions bounded.
 | `SnapshotExportRetryCacheMaxBytes` | `64 MiB` | Maximum snapshot export kept in memory for retries at the same snapshot index. Larger snapshots stream without retry caching. |
 | `ReseedRequestTimeout` | `3 min` | Maximum time a follower-requested reseed may hold committed applies while waiting for the forced snapshot. |
 | `WalStallWarnThreshold` | `500 ms` | Pending WAL-write age at which snapshot open or transfer is deferred for a durable-write stall. |
+
+:::warning Safety option
+With `AllowLegacySnapshotSenders = true`, the receiver accepts snapshot chunks that carry no leader term or endpoint. A chunk from a superseded leader then cannot be fenced by term. Turn it on only while you must accept such a sender, and turn it off again afterward.
+:::
 
 A new session or a new chunk can exceed the count cap or the byte cap. Kommander then evicts the pending sessions with the oldest activity first. Kommander rejects one snapshot that cannot fit inside `SnapshotMaxPendingBytes`.
 
@@ -123,7 +127,7 @@ Snapshot chunk acknowledgements carry a typed `SnapshotInstallOutcome`:
 | `ChunkAccepted` | A non-terminal chunk was staged in order. It says nothing about final installation yet. |
 | `InstallPending` | The snapshot is staged and an install for this partition is queued or running. The sender polls for its outcome. |
 | `Installed` | The application import completed and the durable WAL boundary was written. |
-| `SkippedAlreadyCovered` | The receiver already had a compatible snapshot boundary at or above this index, so no import was needed. |
+| `SkippedAlreadyCovered` | No import ran. Either the receiver's application already applied entries above this index, or the receiver already had a compatible snapshot boundary at or above it. |
 | `NoInstall` | A status query found no running install or retained outcome for the named session. The sender restarts the transfer. |
 | `Rejected` | The chunk or install was refused. The sender records a failure and retries later. |
 
@@ -155,7 +159,7 @@ sequenceDiagram
 
 Only one install per partition can be queued or running. While it runs, the receiver does not stage another snapshot for that partition. A retry or a new leader discovers the existing install and waits for its outcome instead of exporting and buffering a duplicate.
 
-This distinction matters operationally. A terminal success means the receiver's boundary covers the snapshot index, but `Installed` and `SkippedAlreadyCovered` tell you whether the receiver actually imported state during this attempt. A missing outcome is treated as `Rejected`, not as a silent success.
+A terminal success means the receiver's boundary covers the snapshot index, but `Installed` and `SkippedAlreadyCovered` tell you whether the receiver actually imported state during this attempt. A missing outcome is treated as `Rejected`, not as a silent success.
 
 `SnapshotChunkAckTimeout` bounds one request/response for a chunk or install-status query. It does not bound the whole application import. `SnapshotTransferStepTimeout` bounds export, stream reads, and how long an install can go without reporting progress. For a chunk send, the effective timeout is the smaller of the two.
 
@@ -177,7 +181,22 @@ If a follower reports a durable-write stall, the leader defers snapshot transfer
 
 `IRaft.RequestReseedAsync(partitionId)` lets a replica request a fresh whole-partition snapshot from the current leader even when normal Raft catch-up does not require one. Use this when the local application projection is incomplete or untrusted while the replica's Raft log may still look caught up.
 
+```csharp
+// On the replica whose application state is suspect.
+raft.SetCandidacyWithheld(partitionId, true);
+
+RaftOperationStatus status = await raft.RequestReseedAsync(partitionId, cancellationToken);
+```
+
+| Status | Meaning |
+| --- | --- |
+| `Success` | The request was sent and applies are held. This is also the answer when a request is already pending. It does not mean that the install finished. Your `ImportPartitionState` hook shows that. |
+| `NodeIsNotLeader` | This node leads the partition. A leader must give up leadership first, for example with `TransferLeadershipAsync`. |
+| `Errored` | No leader is known, this node does not host the partition, or this node has not joined the cluster yet. |
+
 The request is made on the replica that needs repair. That replica holds committed application delivery for the partition, sends a reseed request to the leader, and waits for a fresh checkpoint. The leader commits a checkpoint newer than the request and ships a forced snapshot. The receiver imports that snapshot even when its existing boundary already covers the snapshot index, because the goal is to repair application state rather than to advance the Raft log boundary.
+
+There is one exception. The receiver still skips the import if its application already applied entries above the snapshot index, because an import would rewind those entries. Holding delivery from the start of the request normally keeps the apply cursor at or below the index.
 
 ```mermaid
 sequenceDiagram
@@ -205,7 +224,7 @@ The same import and durability rules still apply:
 
 Forced reseed does not use the snapshot rescue breaker as a reason to skip import, but it is still bounded by `ReseedRequestTimeout`. If the timeout expires, the follower releases held applies and can request reseed again after the operator or application decides the repair is still needed.
 
-Pair reseed with `SetCandidacyWithheld(partitionId, true)` while the application state is suspect. A withheld replica remains a follower participant, but it does not campaign and it is not accepted as a leadership-transfer target.
+Pair reseed with `SetCandidacyWithheld(partitionId, true)` while the application state is suspect, and release it with `false` after the import. A withheld replica remains a follower participant, but it does not campaign and it ignores a leadership transfer addressed to it. The setting is in memory and per node, so set it again after a restart. It does not step down a replica that leads now.
 
 ## Durable Install Order
 
@@ -262,7 +281,7 @@ Each built-in WAL backend implements the boundary write:
 - Configure a node-private `SnapshotStagingDirectory` when the largest partition snapshot should not reside entirely in memory.
 - Size `SnapshotStagingMemoryBytes` for the receive memory you can afford and monitor disk capacity for spill files.
 - Enable `GrpcEnableSnapshotCompression` when the snapshots are large and the network bandwidth is tighter than the CPU.
-- Keep `AllowLegacySnapshotSenders = false` for a normal cluster.
+- Keep `AllowLegacySnapshotSenders = false` for a normal cluster. It is a safety option.
 - Keep `SnapshotTransferStepTimeout` comfortably above normal application export and network chunk latency. It is a progress timeout, not a whole-snapshot deadline.
 - Size `SnapshotExportRetryCacheMaxBytes` from available heap and normal snapshot size. Set it to `0` or lower only when retry caching is unwanted.
 - If `GetSnapshotStatuses` reports `RescueNotConverging`, inspect the follower's storage and application import path. The leader will probe again according to `SnapshotRescueProbeInterval`.

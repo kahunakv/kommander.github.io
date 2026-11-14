@@ -6,16 +6,10 @@ sidebar_position: 1
 
 Kommander is an open-source distributed consensus library for C#/.NET. It helps several running processes agree on the same ordered stream of changes, even when individual nodes restart, lose network connectivity, or stop responding.
 
-If you have not worked with [Raft](https://raft.github.io/) or consensus algorithms before, the core idea is simple: one node becomes the leader for a partition, that leader accepts a proposed change, and the change is considered committed only after enough replicas have stored it. Your application can then apply committed changes in the same order on every node that hosts that partition.
-
-That gives you a reliable foundation for building services where multiple machines need to behave like one coordinated system.
-
-## In Simple Terms
-
-Think of Kommander as a shared notebook for important decisions:
+Kommander implements [Raft](https://raft.github.io/), a consensus algorithm. You can think of it as a shared notebook for important decisions:
 
 1. One node is allowed to write the next line for a partition.
-2. A majority of the nodes copy that line.
+2. A majority of that partition's replicas copy that line.
 3. After the majority has it, the line is committed.
 4. Every node reads committed lines in the same order and updates its local state.
 
@@ -45,35 +39,31 @@ Your application decides what the lines mean. A line might mean "job 123 started
 | Partition | An independent stream of decisions. Different partitions can have different leaders. |
 | Leader | The node currently allowed to propose new decisions for a partition. |
 | Follower | A node that receives and stores decisions from the leader. |
-| Quorum | A majority of nodes. Kommander waits for quorum before treating a proposal as committed. |
+| Quorum | A majority of a partition's voting replicas. Kommander waits for quorum before treating a proposal as committed. |
 | Log | The ordered list of decisions for a partition. |
 | State machine | Your application code that applies committed log entries to local state. |
 | WAL | Write-ahead log. Durable storage used to remember Raft log entries across restarts. |
 
 ## What You Can Build
 
-Kommander is useful when a single server is not enough, but letting every server make independent decisions would create conflicts. You can use it to build:
+Use Kommander when one server is not enough, and independent decisions on each server would conflict. You can build:
 
 - Replicated state machines where every replica applies the same commands in the same order.
 - Highly available control planes where another node can continue after the leader fails.
 - Partitioned metadata services for tenants, resources, jobs, sessions, or internal platform state.
-- Leader-aware workers where exactly one node coordinates work for a partition at a time.
+- Leader-aware workers where one node at a time can commit decisions for a partition. A former leader can still act locally until it learns of the new leader, so side effects need [fencing](./recipes/leader-owned-workers.md).
 - Durable coordination layers embedded inside your own .NET service.
 - Local simulations and tests for distributed behavior without running a full external database.
 
-Kommander does not decide what your data means. It gives you the ordered, replicated log. Your application decides how each committed log entry changes its own state.
+## What A Quorum Prevents
 
-## Why Consensus Matters
+A process can pause, a network call can time out, a node can restart after it writes data locally, or two machines can disagree about which one leads.
 
-In a distributed system, failures rarely look clean. A process can pause, a network call can time out, a node can restart after writing data locally, or two machines can temporarily disagree about who should make decisions.
+Raft sends every change through a quorum. A leader that cannot reach a quorum cannot commit new work. A leader that reaches a quorum commits changes in one agreed order. Two nodes therefore cannot commit conflicting versions of the same state.
 
-Consensus algorithms handle those failure modes by forcing important changes through a quorum. A quorum is a majority of the nodes responsible for a partition. If a leader cannot reach a quorum, it cannot safely commit new work. If it can reach a quorum, the cluster can make progress while preserving a single agreed order of changes.
+## How A Service Uses Kommander
 
-This is what prevents two nodes from independently committing conflicting versions of the same state.
-
-## How Kommander Helps
-
-Kommander implements Raft as a reusable library. Instead of writing leader election, log replication, commit tracking, failure handling, and recovery yourself, you plug Kommander into your service and focus on your domain state machine.
+Kommander supplies leader election, log replication, commit tracking, failure handling, and recovery. Your code supplies the domain state machine.
 
 A typical Kommander-backed service works like this:
 
@@ -86,11 +76,9 @@ A typical Kommander-backed service works like this:
 
 The most important callback is `OnReplicationReceived`. That is where your service receives a committed log entry and updates its own state.
 
-## What Kommander Is Not
+## What Your Application Owns
 
-Kommander is a library, not a finished database product. It is not a key/value store, lock service, sequencer, cache, or scripting engine by itself.
-
-That boundary is intentional. Kommander owns consensus mechanics. Your application owns the API, data model, serialization format, authorization, business rules, and state transitions.
+Kommander is a library. It is not a finished database, key/value store, lock service, sequencer, cache, or scripting engine. Kommander owns the consensus mechanics. Your application owns the API, data model, serialization format, authorization, business rules, and state transitions.
 
 ## What Kommander Provides
 
@@ -103,18 +91,16 @@ That boundary is intentional. Kommander owns consensus mechanics. Your applicati
 - gRPC, REST/JSON, and in-memory communication adapters.
 - Static, dynamic, and multicast discovery.
 - Hybrid logical clock proposal tickets.
-- Explicit partition executors that own each partition's Raft state serially.
-- Fair read and WAL schedulers for synchronous storage work.
+- Runtime membership changes, partition splits and merges, checkpoints, and snapshot installation.
+- Node authentication with shared secrets or mutual TLS, plus metrics and structured logs.
 - Restore, replication, leadership, and error callbacks.
 - ASP.NET Core route extensions for Raft endpoints.
 
-Kommander targets `.NET 8.0`.
+Kommander targets .NET 8 and .NET 10 (`net8.0`, `net10.0`). It also has browser targets (`net8.0-browser`, `net10.0-browser`) for [thread-free embedded mode](./guides/thread-free-embedded-mode.md).
 
-## When To Reach For It
+## When To Use It
 
-Use Kommander when you are building a replicated service and need a consensus core that stays separate from your domain storage, command format, and network host.
-
-It is a good fit when correctness depends on ordered, replicated decisions. It is probably not the right fit for simple single-node applications, fire-and-forget messaging, eventually consistent caches, or workloads where losing recent writes is acceptable.
+Use Kommander when you are building a replicated service and need a consensus core that stays separate from your domain storage, command format, and network host. [Why Kommander?](./why-kommander.md) lists good fits and the cases where another tool is the better choice.
 
 :::warning
 Kommander is a production-oriented consensus library. As with any quorum-based storage component, validate configuration, storage, security, and operational behavior against your workload before rollout.
