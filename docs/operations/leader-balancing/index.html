@@ -7,7 +7,7 @@
 
 <meta name="algolia-site-verification" content="CCAE52A1C7A7537A">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"><link rel="stylesheet" href="/kommander.github.io/assets/css/styles.69f5b818.css">
-<script src="/kommander.github.io/assets/js/runtime~main.bba20bdb.js" defer="defer"></script>
+<script src="/kommander.github.io/assets/js/runtime~main.aa089b68.js" defer="defer"></script>
 <script src="/kommander.github.io/assets/js/main.ffc08ffb.js" defer="defer"></script>
 </head>
 <body>
@@ -68,7 +68,7 @@
 <p>Kommander also requires enough recent samples, and at least three nodes with such samples. A two-node cluster therefore never classifies a node. A quiet node, a newly restarted node, or a node with stale observations is treated as unknown for that pass. An unknown node that is not classified yet is not drained and is not excluded as a transfer target. A node that is already classified stays classified while it is unknown, as long as at least three other nodes can be judged.</p>
 <p>After <code>SlowNodeEnterPasses</code> consecutive bad passes, the node is classified as degraded. The balancer then stops choosing it as a target and starts transferring the partition leaderships it already holds to healthy voters. After <code>SlowNodeExitPasses</code> consecutive clean passes, the node is released.</p>
 <!-- -->
-<p>This is only a leadership drain. The node keeps its replicas, its vote, and its cluster membership. It can still catch up followers and serve as a follower. The goal is to remove leader-side write pressure from a node whose disk path is much slower than its peers.</p>
+<p>This is only a leadership drain. The node keeps its replicas, its vote, and its cluster membership. It can still catch up followers and serve as a follower. The drain removes leader-side write pressure from a node whose disk path is much slower than its peers.</p>
 <p>The classifier refuses to drain a majority of voters. If half or more of the live voters look slow, Kommander treats that as a cluster-wide storage or load condition instead of a single-node failure.</p>
 <h3 class="anchor anchorTargetStickyNavbar_Vzrq" id="leader-count">Leader Count<a href="#leader-count" class="hash-link" aria-label="Direct link to Leader Count" title="Direct link to Leader Count" translate="no">​</a></h3>
 <p>First, the planner moves leaderships from the nodes above the ideal count to the nodes below it. It needs both kinds of node to plan a move. Take the total leader count divided by the live voter count. A node is over when it leads more than that value rounded up, plus <code>CountDeadband</code>, minus <code>1</code>. A node is under when it leads fewer than that value rounded down. The planner moves the hottest eligible partition from the node with the most leaders to the node with the fewest.</p>

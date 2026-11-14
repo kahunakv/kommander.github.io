@@ -7,7 +7,7 @@
 
 <meta name="algolia-site-verification" content="CCAE52A1C7A7537A">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"><link rel="stylesheet" href="/kommander.github.io/assets/css/styles.69f5b818.css">
-<script src="/kommander.github.io/assets/js/runtime~main.bba20bdb.js" defer="defer"></script>
+<script src="/kommander.github.io/assets/js/runtime~main.aa089b68.js" defer="defer"></script>
 <script src="/kommander.github.io/assets/js/main.ffc08ffb.js" defer="defer"></script>
 </head>
 <body>
@@ -26,7 +26,7 @@
 <li class="">separate public REST endpoints and internal gRPC endpoints</li>
 <li class="">a clean shutdown of the cluster.</li>
 </ul>
-<p>The result is small on purpose. It is not a production database. Its value is the boundary that it shows. Kommander ends at that boundary, and the application design starts.</p>
+<p>SimpleDB is not a production database. It shows where Kommander stops and where your application design starts.</p>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="what-you-will-build">What You Will Build<a href="#what-you-will-build" class="hash-link" aria-label="Direct link to What You Will Build" title="Direct link to What You Will Build" translate="no">​</a></h2>
 <p>The service gives these routes:</p>
 <div class="language-text codeBlockContainer_Ckt0 theme-code-block" style="--prism-background-color:hsl(230, 1%, 98%);--prism-color:hsl(230, 8%, 24%)"><div class="codeBlockContent_QJqH"><pre tabindex="0" class="prism-code language-text codeBlock_bY9V thin-scrollbar" style="background-color:hsl(230, 1%, 98%);color:hsl(230, 8%, 24%)"><code class="codeBlockLines_e6Vv"><div class="token-line" style="color:hsl(230, 8%, 24%)"><span class="token plain">PUT /keys/{key}   Store a string value</span><br></div><div class="token-line" style="color:hsl(230, 8%, 24%)"><span class="token plain">GET /keys/{key}   Read a string value</span><br></div><div class="token-line" style="color:hsl(230, 8%, 24%)"><span class="token plain">GET /health       Report whether the local Raft node is initialized</span><br></div></code></pre></div></div>

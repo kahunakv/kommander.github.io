@@ -7,7 +7,7 @@
 
 <meta name="algolia-site-verification" content="CCAE52A1C7A7537A">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"><link rel="stylesheet" href="/kommander.github.io/assets/css/styles.69f5b818.css">
-<script src="/kommander.github.io/assets/js/runtime~main.bba20bdb.js" defer="defer"></script>
+<script src="/kommander.github.io/assets/js/runtime~main.aa089b68.js" defer="defer"></script>
 <script src="/kommander.github.io/assets/js/main.ffc08ffb.js" defer="defer"></script>
 </head>
 <body>
@@ -59,7 +59,7 @@
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="what-occurs-during-a-restore">What Occurs During A Restore<a href="#what-occurs-during-a-restore" class="hash-link" aria-label="Direct link to What Occurs During A Restore" title="Direct link to What Occurs During A Restore" translate="no">​</a></h2>
 <p>At a restore, Kommander replays the WAL forward from the last committed checkpoint boundary. With an <a class="" href="/kommander.github.io/docs/operations/wal-commit-durability/#application-durability-floor"><code>ApplicationDurabilityProvider</code></a>, the start depends on the floor that it reports. A floor below the checkpoint moves the start down, and on a user partition a floor above the checkpoint moves it up.</p>
 <!-- -->
-<p>For the application, the result is simple:</p>
+<p>For your application:</p>
 <ul>
 <li class="">A newer checkpoint reduces the history that the node can replay.</li>
 <li class="">The older history can disappear after compaction.</li>

@@ -7,7 +7,7 @@
 
 <meta name="algolia-site-verification" content="CCAE52A1C7A7537A">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"><link rel="stylesheet" href="/kommander.github.io/assets/css/styles.69f5b818.css">
-<script src="/kommander.github.io/assets/js/runtime~main.bba20bdb.js" defer="defer"></script>
+<script src="/kommander.github.io/assets/js/runtime~main.aa089b68.js" defer="defer"></script>
 <script src="/kommander.github.io/assets/js/main.ffc08ffb.js" defer="defer"></script>
 </head>
 <body>
@@ -81,7 +81,7 @@
 <p>The terminal chunk starts installation on the partition executor and returns <code>InstallPending</code> as soon as the snapshot is staged and verified. The leader then sends status queries until the receiver reports <code>Installed</code>, <code>SkippedAlreadyCovered</code>, or a failure. A slow import is therefore not misclassified as a failed chunk.</p>
 <!-- -->
 <p>Only one install per partition can be queued or running. While it runs, the receiver does not stage another snapshot for that partition. A retry or a new leader discovers the existing install and waits for its outcome instead of exporting and buffering a duplicate.</p>
-<p>This distinction matters operationally. A terminal success means the receiver&#x27;s boundary covers the snapshot index, but <code>Installed</code> and <code>SkippedAlreadyCovered</code> tell you whether the receiver actually imported state during this attempt. A missing outcome is treated as <code>Rejected</code>, not as a silent success.</p>
+<p>A terminal success means the receiver&#x27;s boundary covers the snapshot index, but <code>Installed</code> and <code>SkippedAlreadyCovered</code> tell you whether the receiver actually imported state during this attempt. A missing outcome is treated as <code>Rejected</code>, not as a silent success.</p>
 <p><code>SnapshotChunkAckTimeout</code> bounds one request/response for a chunk or install-status query. It does not bound the whole application import. <code>SnapshotTransferStepTimeout</code> bounds export, stream reads, and how long an install can go without reporting progress. For a chunk send, the effective timeout is the smaller of the two.</p>
 <p><code>GetSnapshotStatuses(partitionId)</code> sets <code>AwaitingInstall</code> and <code>AwaitingInstallIndex</code> while a transfer has finished sending and waits for the receiver&#x27;s install. <code>InFlightFor</code> can exceed <code>SnapshotTransferStepTimeout</code> in this state when the importer continues to report progress.</p>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="rescue-breaker-and-retry-cache">Rescue Breaker And Retry Cache<a href="#rescue-breaker-and-retry-cache" class="hash-link" aria-label="Direct link to Rescue Breaker And Retry Cache" title="Direct link to Rescue Breaker And Retry Cache" translate="no">​</a></h2>

@@ -7,7 +7,7 @@
 
 <meta name="algolia-site-verification" content="CCAE52A1C7A7537A">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap"><link rel="stylesheet" href="/kommander.github.io/assets/css/styles.69f5b818.css">
-<script src="/kommander.github.io/assets/js/runtime~main.bba20bdb.js" defer="defer"></script>
+<script src="/kommander.github.io/assets/js/runtime~main.aa089b68.js" defer="defer"></script>
 <script src="/kommander.github.io/assets/js/main.ffc08ffb.js" defer="defer"></script>
 </head>
 <body>
@@ -18,7 +18,7 @@
 <p>Use Kommander to build metadata services where each tenant, resource, or namespace key routes to a Raft partition.</p>
 <p>In this recipe, &quot;metadata&quot; means small control-plane data your service uses to make decisions: where a resource lives, who owns it, how traffic is routed, or which node should serve it.</p>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="problem">Problem<a href="#problem" class="hash-link" aria-label="Direct link to Problem" title="Direct link to Problem" translate="no">​</a></h2>
-<p>Metadata services often need stronger ordering than a cache but more control than a general database abstraction:</p>
+<p>Metadata services keep small records that every node must see in the same order:</p>
 <ul>
 <li class="">tenant placement</li>
 <li class="">resource ownership</li>
@@ -26,7 +26,7 @@
 <li class="">shard maps</li>
 <li class="">routing tables.</li>
 </ul>
-<p>The data model is application-specific, but updates still need to be ordered and replicated.</p>
+<p>Your application defines the data model. Kommander orders and replicates the updates.</p>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="when-this-is-a-good-fit">When This Is a Good Fit<a href="#when-this-is-a-good-fit" class="hash-link" aria-label="Direct link to When This Is a Good Fit" title="Direct link to When This Is a Good Fit" translate="no">​</a></h2>
 <p>Use this pattern when you have small, important records that are read often and updated through well-defined commands. It is a good fit for control-plane state, not large user documents or analytics data.</p>
 <p>Partitioning lets independent groups of metadata make progress separately. One tenant&#x27;s metadata changes do not need to share the same Raft partition as every other tenant.</p>
