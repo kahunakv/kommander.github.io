@@ -1,15 +1,15 @@
 # Partition Scaling
 
-Read this page when one node hosts many partitions, for example thousands, and most of them are idle at any moment. Without care, each partition costs a thread and frequent timer work, even when it does nothing. Kommander removes most of that idle cost. The thread use then follows the active partitions, not the total partition count. The fast timer work on a node follows its active partitions and, under the default `EnableCheckQuorum`, the partitions that it leads.
+Read this page when one node hosts many partitions and most of them are idle at any moment. A node can host thousands of partitions. In a simple design, each partition costs a thread and frequent timer work, even when it is idle. Kommander removes most of that idle cost. The thread use then follows the active partitions. It doesn't grow with the total partition count. The fast timer work on a node follows its active partitions and, under the default `EnableCheckQuorum`, the partitions that it leads.
 
 Kommander supports clusters with many partitions, where only a smaller set is active at one moment.
 
-Two runtime features make that practical:
+Two runtime features make that practical.
 
-- a shared executor pool, so each partition does not need its own operating-system thread
-- hot-set leader checks, so quiesced follower replicas do not receive frequent `CheckLeader` ticks.
+- A shared executor pool. A partition then doesn't need a dedicated operating-system thread.
+- Hot-set leader checks. Quiesced follower replicas then don't receive frequent `CheckLeader` ticks.
 
-The hot set is the group of partitions on a node that receive the fast ticks. It holds the active partitions, and also the quiesced partitions that the node leads while `EnableCheckQuorum` is on.
+The hot set is the group of partitions on a node that receive the fast ticks. It contains the active partitions. While `EnableCheckQuorum` is on, it also contains the quiesced partitions that the node leads.
 
 Both features are on by default. `EnableSharedExecutorPool = true` enables the pool and the hot-set checks. A follower replica leaves the hot set when it quiesces, and `EnableQuiescence` is also `true` by default. For most clusters, you do not need to change anything. Tune `PartitionExecutorPoolSize` only when the operation latency rises while the CPU is not saturated. See [How To Size The Pool](#how-to-size-the-pool).
 
@@ -21,9 +21,9 @@ Each user partition is a serial Raft state machine. The work for one partition m
 
 With the shared executor pool, idle partitions keep their state, but they own no dedicated worker threads. An active partition signals that it has work. A bounded pool then drains a slice of that work. The worker then moves to another ready partition.
 
-`RaftPartitionExecutor` still owns the queues and the serial execution for one partition. The difference is the way that the runtime drains the queued work.
+With the pool, `RaftPartitionExecutor` owns the queues and the serial execution for one partition. The difference is the way that the runtime drains the queued work.
 
-With `EnableSharedExecutorPool = true`, all partition executors share a fixed pool of worker threads:
+With `EnableSharedExecutorPool = true`, all partition executors share a fixed pool of worker threads.
 
 1. A producer posts work to a partition executor.
 2. The executor marks itself runnable and enters the global ready queue.
@@ -48,26 +48,26 @@ sequenceDiagram
     Note over W: move to another ready partition
 ```
 
-One guarantee does not change: two workers never drain the same partition at the same time. That single-owner rule keeps the Raft state machine serial. It also prevents concurrency surprises inside one partition that the application can see.
+One guarantee does not change: two workers never drain the same partition at the same time. Because of that single-owner rule, the Raft state machine is serial. The rule also prevents concurrency surprises in one partition that the application can see.
 
 ## Hot-Set Leader Checks
 
-Kommander runs `CheckLeader` at regular intervals. The check sends heartbeats, detects missing leaders, and starts elections.
+Kommander calls `CheckLeader` at regular intervals. The check sends heartbeats and detects missing leaders. When a leader is missing, the check starts an election.
 
-With the shared executor pool enabled, Kommander does not post this fast timer work to every user partition at every tick. The rules are:
+With the shared executor pool enabled, a tick posts the fast timer work only to some user partitions. Five rules decide which partitions get it.
 
 - Kommander always checks partition `0`, the system partition.
 - Kommander checks active user partitions at each `CheckLeaderInterval`.
 - Kommander skips quiesced follower replicas in the fast cycle.
-- Kommander keeps a quiesced leader in the fast cycle while `EnableCheckQuorum` is on, which is the default. It skips that leader only when `EnableCheckQuorum` is off.
+- A quiesced leader is in the fast cycle while `EnableCheckQuorum` is on, which is the default. Kommander skips that leader if `EnableCheckQuorum` is off.
 - A full safety sweep checks all partitions at each `UpdateNodesInterval`.
 
-With the defaults, `CheckLeaderInterval` is `250 ms` and `UpdateNodesInterval` is `5 s`. Therefore, the fast cycle runs four times each second. The full sweep runs approximately every five seconds.
+With the defaults, `CheckLeaderInterval` is `250 ms` and `UpdateNodesInterval` is `5 s`. Therefore, the fast cycle happens four times each second, and the full sweep happens approximately once in five seconds.
 
-A quiesced leader stays in the fast cycle because its own tick drives the [check-quorum probe](../guides/partition-quiescence.md#check-quorum-probes). The sweep alone is too slow: by default it runs every `5 s`, and the check-quorum window is `2 s`. The tick does little work while the partition stays quiesced. It evaluates check quorum and looks for a lagging peer.
+A quiesced leader is in the fast cycle because the tick of that partition drives the [check-quorum probe](../guides/partition-quiescence.md#check-quorum-probes). The sweep alone is too slow. By default, the sweep interval is `5 s`, and the check-quorum window is `2 s`. The tick does little work while the partition is quiesced. It evaluates check quorum and looks for a lagging peer.
 
 :::warning Safety option
-Do not turn off `EnableCheckQuorum` to remove these ticks. With it off, a leader that lost contact with its voters does not step down on its own, and it keeps accepting writes that can never commit until it learns of a newer term.
+Do not turn off `EnableCheckQuorum` to remove these ticks. With it off, a leader that lost contact with its voters does not step down by itself. It continues to accept writes that can never commit until it learns of a newer term.
 :::
 
 ## Relationship To Quiescence
@@ -76,13 +76,13 @@ Partition scaling and partition quiescence solve different parts of the same pro
 
 | Feature | Reduces | How |
 | --- | --- | --- |
-| Shared executor pool | Thread cost and scheduler cost | Many partitions share a bounded worker pool instead of one thread each. |
+| Shared executor pool | Thread cost and scheduler cost | Many partitions share a bounded worker pool. A partition doesn't get a dedicated thread. |
 | Hot-set leader checks | Timer wakeups and CPU overhead | Quiesced follower replicas skip the fast `CheckLeader` ticks. Active partitions and, under `EnableCheckQuorum`, quiesced leaders keep them. |
 | Partition quiescence | Network heartbeat traffic | Idle leaders stop the periodic heartbeats of each partition, apart from check-quorum probes. Followers then use SWIM node liveness. |
 
 SWIM is the failure detector of Kommander. It tracks the liveness of each node.
 
-The hot-set membership follows the quiescence state and the role of the node. A follower replica leaves the hot set when it quiesces. A leader leaves only if `EnableCheckQuorum` is off. A partition returns to the hot set when a write, an append, a vote, or a relevant failure signal wakes it.
+The hot-set membership follows the quiescence state and the role of the node. A follower replica leaves the hot set when it quiesces. A leader leaves only if `EnableCheckQuorum` is off. A partition returns to the hot set when an event wakes it, for example a write or a relevant failure signal.
 
 ```mermaid
 stateDiagram-v2
@@ -107,10 +107,10 @@ See [Partition Quiescence](../guides/partition-quiescence.md) for the network si
 
 Kommander skips the fast ticks for quiet follower replicas. It does not forget them.
 
-Kommander has two wake paths:
+Kommander has two wake paths.
 
 - SWIM marks the leader node `Suspect` or `Dead`. Kommander then returns each partition that believed in that leader to the hot set.
-- The periodic full safety sweep checks every partition as a backstop.
+- The periodic full safety sweep checks all partitions as a backstop.
 
 In normal operation, the failover of a quiet partition depends on SWIM detection. It does not wait for the slower sweep only.
 
@@ -124,7 +124,7 @@ In normal operation, the failover of a quiet partition depends on SWIM detection
 | `UpdateNodesInterval` | `5000 ms` | The membership refresh cadence. It is also the approximate cadence of the full safety sweep across all partitions. |
 | `EnableQuiescence` | `true` | Permits an idle partition to suppress its periodic heartbeats, and permits a quiesced follower replica to leave the hot set. |
 | `QuiesceAfter` | `1500 ms` | The idle time before a partition can quiesce. |
-| `EnableCheckQuorum` | `true` | **Safety option.** Makes a leader step down when it loses contact with a majority. While it is on, a quiesced leader stays in the hot set. |
+| `EnableCheckQuorum` | `true` | **Safety option.** Makes a leader step down when it loses contact with a majority. While it is on, a quiesced leader is part of the hot set. |
 
 There is no separate setting for the hot-set interval. `CheckLeaderInterval` and `UpdateNodesInterval` give the fast cadence and the slow cadence.
 
@@ -134,7 +134,7 @@ Start with the default `PartitionExecutorPoolSize = 0`. That default uses the pr
 
 The pool size must follow the number of partitions that do CPU-side Raft work at the same time. It must not follow the total partition count. Ten thousand idle partitions do not need ten thousand executor threads.
 
-Use these signals when you tune the pool:
+Use these signals when you tune the pool.
 
 - Increase `PartitionExecutorPoolSize` only if the operation latency rises while the CPU is not saturated.
 - Keep the value when the CPU is saturated. More threads then mainly add context switches.
@@ -147,13 +147,13 @@ The WAL scheduler and its write I/O threads do the fsync work. An fsync is a dur
 
 Partition scaling does not change the Raft safety rules, the quorum math, the log format, the terms, or the commit behavior.
 
-It also does not unload the partition metadata. It does not close the WAL handle of a partition. Kommander keeps resident partitions in memory. Each WAL adapter handles the storage through its own shared or sharded structures. This optimization covers threads, scheduling, periodic checks, and idle overhead only.
+It also does not unload the partition metadata. It does not close the WAL handle of a partition. Resident partitions remain in memory. Each WAL adapter manages the storage with its shared or sharded structures. This optimization covers only the thread cost and the scheduling cost of idle partitions, for example their periodic checks.
 
 ## Operational Notes
 
 - Keep `EnableSharedExecutorPool = true` for large partition counts.
-- Watch the partition queue depths, the scheduler queue depths, and the operation latency when you size the pool.
-- Control-plane work keeps its priority over client work inside each drain cycle of the executor.
+- When you size the pool, watch the queue depths and the operation latency.
+- In each drain cycle of the executor, control-plane work has priority over client work.
 - The partition lifecycle removes a stopped or removed partition from the hot set.
 - Disable quiescence if you disable SWIM. Quiet partitions must not depend on node-liveness signals that are not available.
 

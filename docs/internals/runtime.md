@@ -1,6 +1,6 @@
 # Runtime
 
-Kommander's runtime is process-level coordination plus per-partition ownership. One `RaftManager` object coordinates the process. Each partition owns its own Raft state.
+Kommander's runtime is process-level coordination plus per-partition ownership. One `RaftManager` object coordinates the process. Each partition owns its Raft state.
 
 Read this page when you debug startup or shutdown, or when you want to know which object owns which resource. It shows what `JoinCluster` starts, and the order in which `LeaveCluster` stops it. You do not need to manage these parts yourself.
 
@@ -31,7 +31,14 @@ flowchart LR
     P0 -. "replicated ranges" .-> PN
 ```
 
-`JoinCluster` registers the node through discovery, starts the fair schedulers, creates the system partition, and waits until user partitions are initialized. `JoinCluster(seeds)` skips the discovery registration and instead asks the seeds to admit the node as a learner. The diagram shows the discovery path.
+On the discovery path, `JoinCluster` has four steps.
+
+1. It registers the node through discovery.
+2. It starts the fair schedulers.
+3. It creates the system partition.
+4. It waits until the user partitions are initialized.
+
+`JoinCluster(seeds)` skips the discovery registration and instead asks the seeds to admit the node as a learner. The diagram shows the discovery path.
 
 ```mermaid
 sequenceDiagram
@@ -53,20 +60,20 @@ sequenceDiagram
     M-->>App: JoinCluster completes once initialized
 ```
 
-`LeaveCluster` stops work in a deliberate order:
+`LeaveCluster` stops work in a deliberate order of twelve steps.
 
-1. try to commit this node's removal from the cluster roster, if the node is in a committed roster with at least one other voter
-2. mark the node as no longer joined
-3. stop timers so no new periodic work is injected
-4. drain the partition queues
-5. stop the read and WAL schedulers while the executors still run, so WAL completions can be posted back
-6. drain the partition queues again to process those completions
-7. stop user partition executors
-8. stop the system partition executor
-9. stop the shared executor pool
-10. stop transport dispatch
-11. stop the system coordinator
-12. dispose owned resources when you pass `dispose: true`.
+1. Try to commit this node's removal from the cluster roster, if the node is in a committed roster with at least one other voter.
+2. Mark the node as no longer joined.
+3. Stop timers so no new periodic work is injected.
+4. Drain the partition queues.
+5. Stop the read and WAL schedulers while the executors are active. This means that WAL completions can be posted back.
+6. Drain the partition queues again to process those completions.
+7. Stop user partition executors.
+8. Stop the system partition executor.
+9. Stop the shared executor pool.
+10. Stop transport dispatch.
+11. Stop the system coordinator.
+12. Dispose owned resources when you pass `dispose: true`.
 
 ## System Partition
 
@@ -76,12 +83,12 @@ Application workload data belongs on user partitions. On partition `0`, public r
 
 ## User Partitions
 
-User partitions start at `1`. They are created from ranges replicated through the system partition. Each user partition has:
+User partitions start at `1`. They are created from ranges replicated through the system partition. Each user partition has these five items, separate from the other partitions.
 
-- a range of hash values
-- its own Raft leader
-- its own executor
-- its own state machine
-- its own WAL recovery and commit path.
+- A range of hash values.
+- A Raft leader.
+- An executor.
+- A state machine.
+- A WAL recovery and commit path.
 
-Different partitions can have different leaders. That is how Kommander spreads coordination work across nodes while keeping strict order inside a single partition.
+Different partitions can have different leaders. This means that Kommander spreads coordination work across nodes, and the order in a single partition is strict.

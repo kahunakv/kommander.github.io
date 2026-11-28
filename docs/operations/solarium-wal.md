@@ -1,14 +1,19 @@
 # Solarium WAL
 
-[SolariumDb.Kommander](https://solariumdb.github.io/docs/integrations/kommander/) provides `SolariumWAL`, an external durable implementation of Kommander's `IWAL` interface. You pass it to `RaftManager` in the same position as `RocksDbWAL`, `SqliteWAL`, or `InMemoryWAL`. Kommander itself does not need a fork or a storage-specific configuration flag.
+[SolariumDb.Kommander](https://solariumdb.github.io/docs/integrations/kommander/) provides `SolariumWAL`, an external durable implementation of Kommander's `IWAL` interface. You pass it to `RaftManager` in the same position as the built-in WAL adapters, for example `RocksDbWAL`. Kommander itself does not need a fork or a storage-specific configuration flag.
 
-Solarium is useful when you want a durable WAL implemented in .NET without shipping the native RocksDB library. The integration preserves the Raft-facing behavior that Kommander expects, including log shards, commit and compaction frontiers, checkpoints, snapshot boundaries, hard state, and the HLC floor.
+Solarium is useful when you want a durable WAL implemented in .NET, and you don't want to ship the native RocksDB library. The integration preserves the Raft-facing behavior that Kommander expects.
 
-Solarium is pre-1.0 software, and its own guide warns that the on-disk format can still change. That matters for a durable WAL, so plan for a possible rebuild of a replica's WAL directory on an upgrade, and exercise upgrades in staging. `SolariumDb.Kommander` is maintained and versioned separately from Kommander, and each release is built against a specific Kommander version. Check the [official integration guide](https://solariumdb.github.io/docs/integrations/kommander/) for the current Solarium version and the supported Kommander and .NET versions before upgrading either dependency.
+- Log shards.
+- Commit and compaction frontiers.
+- Checkpoints and snapshot boundaries.
+- Hard state and the HLC floor.
+
+Solarium is pre-1.0 software, and the Solarium guide warns that the on-disk format can change. That matters for a durable WAL. Plan for a possible rebuild of a replica's WAL directory on an upgrade, and exercise upgrades in staging. `SolariumDb.Kommander` is maintained and versioned separately from Kommander, and each release is built against a specific Kommander version. Check the [official integration guide](https://solariumdb.github.io/docs/integrations/kommander/) for the current Solarium version and the supported Kommander and .NET versions before upgrading either dependency.
 
 ## Create The WAL
 
-Add the `SolariumDb.Kommander` package according to the official Solarium instructions, then construct `SolariumWAL` and pass it to the node:
+Add the `SolariumDb.Kommander` package according to the official Solarium instructions. Then construct `SolariumWAL` and pass it to the node.
 
 ```csharp
 using Kommander;
@@ -43,15 +48,15 @@ The WAL stores its database under `{path}/{revision}` and creates that directory
 | `syncWrites` | Whether a write is flushed to disk before it returns. Defaults to `true`. |
 | `options` | Optional `SolariumWalOptions` for storage-engine tuning and shared resources. |
 
-`RaftManager` disposes the WAL when the manager is disposed. Resources supplied through `SolariumWalOptions`, such as a storage environment, write-buffer manager, or block cache, remain owned by the host. Dispose the WAL first and those shared resources afterward.
+`RaftManager` disposes the WAL when the manager is disposed. The host owns the resources that it supplies through `SolariumWalOptions`, for example a storage environment or a block cache. Dispose the WAL first and those shared resources afterward.
 
 ## Durability
 
 Keep `syncWrites: true` for a node whose acknowledged Raft log must survive power loss. The adapter flushes a write before returning from `IWAL.Write`.
 
-With `syncWrites: false`, a write reaches the operating system before returning but is not forced to stable storage. It can survive a process crash while still being vulnerable to power loss or an operating-system crash. Use this mode only when that durability tradeoff is intentional, such as a benchmark or a disposable test cluster.
+With `syncWrites: false`, a write reaches the operating system before returning but is not forced to stable storage. It can survive a process crash. However, power loss or an operating-system crash can lose it. Use this mode only when that durability tradeoff is intentional, such as a benchmark or a disposable test cluster.
 
-Kommander's `WalSingleFsyncCommit`, cross-partition scheduler batching, backpressure, compaction, and checkpoint behavior continue to operate above the adapter. Solarium decides how each `IWAL` operation is represented and persisted.
+The Kommander features above the adapter continue to operate, for example `WalSingleFsyncCommit` and the checkpoint behavior. Solarium decides how each `IWAL` operation is represented and persisted.
 
 ## Storage Compatibility
 
@@ -61,7 +66,7 @@ Do not switch an existing node by pointing `SolariumWAL` at its RocksDB path. Mo
 
 ## Tuning And Shared Memory
 
-`SolariumWalOptions` controls the storage-engine resources and shard behavior. The main options are:
+`SolariumWalOptions` controls the storage-engine resources and shard behavior with these main options.
 
 | Option | Purpose |
 | --- | --- |
@@ -77,13 +82,13 @@ Do not switch an existing node by pointing `SolariumWAL` at its RocksDB path. Mo
 | `Environment` | Selects the storage environment, including the optional Linux io_uring environment. |
 | `TickSource` | Supplies the clock used by failure logging and probe cadence. |
 
-The host owns shared memory resources. When a write-buffer manager and block cache are shared with another Solarium database, size the budget for both the Kommander WAL and the application database. An undersized budget can cause frequent flushes and higher write amplification without changing Raft safety.
+The host owns shared memory resources. When a write-buffer manager and block cache are shared with another Solarium database, size the budget for both the Kommander WAL and the application database. An undersized budget can cause frequent flushes and higher write amplification. It doesn't change Raft safety.
 
-The Solarium guide documents the current defaults and their relationship to `RocksDbWalTuning`. Treat those defaults as version-specific rather than copying them permanently into application configuration.
+The Solarium guide documents the current defaults and their relationship to `RocksDbWalTuning`. Treat those defaults as version-specific. Don't copy them permanently into application configuration.
 
 ## Optional io_uring Environment
 
-On Linux, `Solarium.IoUring` can supply an `IoUringStorageEnvironment`:
+On Linux, `Solarium.IoUring` can supply an `IoUringStorageEnvironment`.
 
 ```csharp
 using Solarium.IoUring;
@@ -99,23 +104,23 @@ using SolariumWAL wal = new(
 );
 ```
 
-The host owns the environment, so dispose it after the WAL. Benchmark the default and io_uring environments with your workload before choosing one; the best result depends on whether writes are synchronized and on the storage device.
+The host owns the environment. Dispose it after the WAL. Benchmark the default and io_uring environments with your workload before choosing one; the best result depends on whether writes are synchronized and on the storage device.
 
 ## Storage Failure Recovery
 
 After a write failure, Solarium prevents later database writes from proceeding blindly. `SolariumWAL` probes the volume with a small durable file write and probes the database with a canary write. It reopens the database only when the volume works but the database remains failed, then retries the operation once.
 
-If the volume still rejects writes, such as when a disk is full, the adapter returns `RaftOperationStatus.Errored` and leaves the database closed or failed. Kommander's ordinary retry, WAL-stall detection, and leader step-down behavior remain responsible for the consensus-side response. Fix the storage condition rather than relying on repeated reopen attempts.
+If writes to the volume continue to fail, for example when a disk is full, the adapter returns `RaftOperationStatus.Errored` and leaves the database closed or failed. The normal Kommander mechanisms handle the consensus-side response, for example WAL-stall detection and leader step-down. Fix the storage condition. Don't rely on repeated reopen attempts.
 
-Damage to the database files is different, because a reopen cannot repair it. On a corruption status, `SolariumWAL` fail-stops: it refuses every later write and never reopens. Kommander then moves the partitions to `EngineFailed`, and a leader steps down. A damaged open throws, so the node does not start. `raft.wal.engine_fail_stops_total` counts these events. For the repair, move the damaged directory aside and let the node rebuild from its peers.
+Damage to the database files is different. A reopen can't repair it. On a corruption status, `SolariumWAL` fail-stops. All later writes fail, and the adapter doesn't reopen the database. Kommander then moves the partitions to `EngineFailed`, and a leader steps down. An open of a damaged database throws an exception. This means that the node doesn't start. `raft.wal.engine_fail_stops_total` counts these events. For the repair, move the damaged directory aside and let the node rebuild from its peers.
 
-A log file that is cut after its fsync is also not a reopen case. A sync ledger beside the database detects the cut at open, and `raft.wal.lost_synced_writes_total` counts it. The WAL keeps taking writes, and Kommander quarantines the partitions until a leader reconciles them.
+A log file that is cut after its fsync is also not a reopen case. A sync ledger beside the database detects the cut at open, and `raft.wal.lost_synced_writes_total` counts it. The WAL continues to take writes, and Kommander quarantines the partitions until a leader reconciles them.
 
 ## Metrics
 
-Kommander's adapter-independent WAL metrics remain on the `Kommander` meter. These include scheduler batches, operations, queue depth, oldest pending write age, write duration, and compaction passes.
+Kommander's adapter-independent WAL metrics remain on the `Kommander` meter. Examples are the queue depth and the oldest pending write age.
 
-Storage-engine gauges from `SolariumWAL` are published on the separate `Solarium.Kommander` meter. Register both meters:
+Storage-engine gauges from `SolariumWAL` are published on the separate `Solarium.Kommander` meter. Register both meters.
 
 ```csharp
 builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics
@@ -123,7 +128,7 @@ builder.Services.AddOpenTelemetry().WithMetrics(metrics => metrics
     .AddMeter(SolariumWalMetrics.MeterName));
 ```
 
-The Solarium meter publishes storage pressure and memory signals using the same `raft.wal.*` names and meanings as the corresponding RocksDB metrics, including:
+The Solarium meter publishes storage pressure and memory signals. These signals use the same `raft.wal.*` names and meanings as the corresponding RocksDB metrics. They cover seven areas.
 
 - delayed or stopped writes
 - live SSTable bytes and level file counts
@@ -143,7 +148,8 @@ Listen to both meters when building dashboards. Otherwise the consensus and sche
 - Register both the `Kommander` and `Solarium.Kommander` meters
 - Dispose host-owned environments and shared memory resources after the WAL
 - Validate dependency compatibility before upgrades
-- Exercise restart, snapshot installation, compaction, and disk-full handling in staging
+- Exercise restart and disk-full handling in staging
+- Exercise snapshot installation and compaction in staging
 
-For the complete option defaults, format details, concurrency rules, conformance tests, and benchmarks, read the [Solarium.Kommander integration guide](https://solariumdb.github.io/docs/integrations/kommander/).
+For more information, for example the complete option defaults and the benchmarks, see the [Solarium.Kommander integration guide](https://solariumdb.github.io/docs/integrations/kommander/).
 

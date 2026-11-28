@@ -1,24 +1,24 @@
 # Heterogeneous Write Coalescing
 
-Use `ReplicateEntries` when one request in your service produces several records of different kinds for the same partition. You write them all with one call. Kommander can put the entries into fewer proposals and fewer replication round trips than separate `ReplicateLogs` calls. You still get one result for each entry. You do not need to configure anything.
+Use `ReplicateEntries` when one request in your service produces several records of different kinds for the same partition. You write them all with one call. Kommander can put the entries into fewer proposals and fewer replication round trips than separate `ReplicateLogs` calls. You get one result for each entry. You do not need to configure anything.
 
-Use it when your service makes several independent records at one time. Examples are:
+Use it when your service makes several independent records at one time, for example a key/value update and a lock record.
 
-- key/value updates
-- lock records
-- receipts
-- metadata entries
-- a transaction prepare record.
-
-`ReplicateLogs` is still the correct API when every payload has the same log type and the same commit behavior. `ReplicateEntries` is for a mixed batch. Each entry in that batch needs its own type, its own result, and its own generation fence. A generation fence protects a partition from a write with an old generation number.
+`ReplicateLogs` is the correct API when all payloads have the same log type and the same commit behavior. `ReplicateEntries` is for a mixed batch, where each entry has a separate type and a separate result. Each entry can also have a separate generation fence. A generation fence protects a partition from a write with an old generation number.
 
 ## Compared With ReplicateLogs
 
-With `ReplicateLogs`, one call has one partition, one log type, one `autoCommit` value, one generation fence, and one result for the proposal.
+A consumer with several unrelated record types must usually make several `ReplicateLogs` calls. A `ReplicateEntries` call takes one list, and each entry in that list has separate metadata.
 
-A consumer with several unrelated record types must usually make several calls.
+| Setting | `ReplicateLogs` | `ReplicateEntries` |
+| --- | --- | --- |
+| Partition | One for the call | One for the call |
+| Log type | One for the call | One for each entry |
+| `autoCommit` | One for the call | One for each entry |
+| Generation fence | One for the call | One for each entry |
+| Result | One for the proposal | One for each entry |
 
-`ReplicateEntries` accepts one list. Each entry in that list carries its own metadata:
+The example writes three entries of different types in one call.
 
 ```csharp
 RaftBatchReplicationResult result = await raft.ReplicateEntries(
@@ -35,7 +35,7 @@ RaftBatchReplicationResult result = await raft.ReplicateEntries(
 
 ## Batch Shape
 
-Each entry is a `RaftProposalEntry`:
+Each entry is a `RaftProposalEntry`.
 
 ```csharp
 public readonly record struct RaftProposalEntry(
@@ -47,14 +47,11 @@ public readonly record struct RaftProposalEntry(
 );
 ```
 
-`ExpectedTerm` names the term in which the caller saw this node lead. Zero turns the check off. A mismatch applies to the whole batch. See [Rejections](#rejections).
+`ExpectedTerm` names the term in which the caller saw this node lead. Zero turns the check off. If the term doesn't match, the batch fails. See [Rejections](#rejections).
 
-The batch has one target partition. Inside that batch, the shape is:
+The batch has one target partition. In that batch, the auto-commit entries come first, and one optional manual group can come after them.
 
-- a first group of auto-commit entries
-- one optional manual group after it.
-
-Valid examples:
+These shapes are valid.
 
 ```text
 [ auto, auto, auto ]
@@ -62,18 +59,18 @@ Valid examples:
 [ manual, manual ]
 ```
 
-Invalid examples:
+These shapes are invalid.
 
 ```text
 [ auto, manual, auto ]
 [ manual, auto ]
 ```
 
-The manual group must be last, because a rollback removes a suffix. A manual entry in the middle causes a risk. Its rollback can also remove the entries after it.
+The manual group must be last. A rollback removes a suffix, and the rollback of a manual entry in the middle can also remove the entries after it.
 
 ## Auto-Commit Batch
 
-A batch with auto-commit entries only is the common case:
+A batch with auto-commit entries only is the common case.
 
 ```csharp
 RaftBatchReplicationResult result = await raft.ReplicateEntries(
@@ -89,20 +86,20 @@ RaftBatchReplicationResult result = await raft.ReplicateEntries(
 );
 ```
 
-After a successful call:
+After a successful call, these statements are true.
 
 - `result.Success` is `true`.
 - `result.Status` is `Success`.
 - Each admitted entry has a `RaftEntryResult`.
 - Each auto-commit entry has `Status = Success`.
 - Each auto-commit entry has `Ticket = HLCTimestamp.Zero`.
-- Each entry reports its own `LogIndex`.
+- Each entry has a separate `LogIndex`.
 
 The index of the result list agrees with the index of the input list. `result.Entries[2]` describes the third input entry.
 
 ## Manual Group At The End
 
-A batch can end with manual entries:
+A batch can end with manual entries.
 
 ```csharp
 RaftBatchReplicationResult result = await raft.ReplicateEntries(
@@ -117,7 +114,7 @@ RaftBatchReplicationResult result = await raft.ReplicateEntries(
 );
 ```
 
-The auto prefix commits first. Kommander proposes the manual suffix after that. The manual suffix then stays pending.
+The auto prefix commits first. Kommander proposes the manual suffix after that. The manual suffix is then pending.
 
 ```mermaid
 sequenceDiagram
@@ -135,13 +132,13 @@ sequenceDiagram
   App->>L: CommitLogs or RollbackLogs with the ticket
 ```
 
-A manual entry reports these values:
+A manual entry has three values in its result.
 
 - `Status = Pending`
 - its assigned `LogIndex`
 - a shared ticket.
 
-Use `result.TicketId` to complete the manual group:
+Use `result.TicketId` to complete the manual group.
 
 ```csharp
 HLCTimestamp ticket = result.TicketId;
@@ -149,7 +146,7 @@ HLCTimestamp ticket = result.TicketId;
 await raft.CommitLogs(1, ticket, cancellationToken);
 ```
 
-You can also roll it back:
+You can also roll it back with the same ticket.
 
 ```csharp
 await raft.RollbackLogs(1, ticket, cancellationToken);
@@ -159,7 +156,7 @@ The manual group is a clean suffix. Therefore, its rollback does not remove the 
 
 ## Generation Fence For Each Entry
 
-Each entry has its own `ExpectedGeneration`.
+Each entry has a separate `ExpectedGeneration`.
 
 ```csharp
 RaftBatchReplicationResult result = await raft.ReplicateEntries(
@@ -174,19 +171,19 @@ RaftBatchReplicationResult result = await raft.ReplicateEntries(
 );
 ```
 
-The generation behavior is:
+The fence works on each entry separately.
 
 - `ExpectedGeneration = 0` disables the fence for that entry.
 - A generation above zero that matches admits the entry.
 - A stale generation above zero drops that entry only, with `PartitionMoved`.
-- The other entries can still commit.
+- The other entries can commit.
 
-The fence can reject every entry. Kommander then appends nothing. The overall result reports `PartitionMoved`.
+If no entry passes the fence, Kommander doesn't append any entry. The overall status is then `PartitionMoved`.
 
-Kommander reads the generation once, when it classifies the batch. What happens if a split or a merge lands after that depends on the batch:
+Kommander reads the generation once, when it classifies the batch. If a split or a merge lands after that, the result depends on the batch.
 
-- **A batch with some `ExpectedGeneration = 0` entries, like the example above:** the fence is best effort. The admitted entries can still be written after the partition moved.
-- **A batch where every admitted entry has a generation above zero:** Kommander checks the generation again when it admits the proposal, and that check fences the whole admitted group.
+- **A batch with some `ExpectedGeneration = 0` entries, like the example above:** the fence is best effort. The admitted entries can be written after the partition moved.
+- **A batch where all admitted entries have a generation above zero:** Kommander checks the generation again when it admits the proposal. That check fences the admitted group as one unit.
 
 ```mermaid
 flowchart TD
@@ -201,11 +198,11 @@ flowchart TD
   any -- no --> none["Append nothing, overall PartitionMoved"]
 ```
 
-This behavior is useful with elastic partitions, because a key range can move after a split or a merge. A caller can examine the result of each entry. It can then refresh the partition map for the stale entries. It can retry only the entries that moved.
+This behavior is useful with elastic partitions. A key range can move after a split or a merge. A caller can examine the result of each entry. It can then refresh the partition map for the stale entries. It can retry only the entries that moved.
 
 ## Read The Results
 
-`ReplicateEntries` returns a `RaftBatchReplicationResult`:
+`ReplicateEntries` returns a `RaftBatchReplicationResult`.
 
 ```csharp
 public sealed class RaftBatchReplicationResult
@@ -223,7 +220,7 @@ public readonly record struct RaftEntryResult(
 );
 ```
 
-The status of each entry is:
+The table shows the status values of an entry.
 
 | Status | Meaning | `LogIndex` | `Ticket` |
 | --- | --- | ---: | --- |
@@ -232,36 +229,32 @@ The status of each entry is:
 | `PartitionMoved` | The fence rejected the entry. Kommander did not append it. | `-1` | `HLCTimestamp.Zero` |
 | Other status | The batch or the proposal failed. The entry's outcome can be unknown, see below. | `-1` | `HLCTimestamp.Zero` |
 
-The overall result is:
-
-- `Success = true` means that Kommander admitted a minimum of one entry, and that every admitted entry is `Success` or `Pending`.
-- An individual entry can still be `PartitionMoved`.
-- `Success = false` means a rejection of the batch, a leadership failure, a failed proposal, or a fence that rejected all the entries.
+`Success = true` means that Kommander admitted at least one entry, and that all admitted entries are `Success` or `Pending`. An individual entry can be `PartitionMoved` in a successful batch. `Success = false` means that the batch or the proposal failed, for example because of a leadership failure or a fence that rejected all the entries.
 
 Always examine `Entries` when `Success` is `false` or when you use a fence for each entry.
 
 :::warning A failed batch can still have written entries
-Two failures need care before a retry:
+Two failures need care before a retry.
 
-- **The manual group fails after the auto group committed.** The auto entries keep `Status = Success` and their `LogIndex`, while the overall `Success` is `false`. A retry of the whole batch writes those auto entries twice. Retry only the entries that did not succeed.
-- **The wait for a quorum fails.** Kommander already proposed the entries, but they report the failure status and `LogIndex = -1`. They can still commit later. Make your entries safe to apply twice, or check for them before a retry.
+- **The manual group fails after the auto group committed.** The auto entries keep `Status = Success` and their `LogIndex`, while the overall `Success` is `false`. If you retry the batch, those auto entries are written twice. Retry only the entries that did not succeed.
+- **The wait for a quorum fails.** Kommander already proposed the entries, but they report the failure status and `LogIndex = -1`. They can commit later. Make your entries safe to apply twice, or check for them before a retry.
 :::
 
 ## Rejections
 
-Kommander refuses the whole batch before it appends anything in these cases:
+In these cases, the batch fails before Kommander appends any entry.
 
-- An auto-commit entry comes after a manual entry. The result has `Status = Errored` in the batch and in every entry.
-- `ExpectedTerm` is not the current term of this partition, or two entries name different non-zero terms. The result has `Status = TermMismatch` in the batch and in every entry.
+- An auto-commit entry comes after a manual entry. The batch and all its entries have `Status = Errored`.
+- `ExpectedTerm` is not the current term of this partition, or two entries name different non-zero terms. The batch and all its entries have `Status = TermMismatch`.
 - The batch uses the reserved `_RaftSystem` log type on partition `0`. This case throws `RaftException` and returns no result.
 
-A batch can have some fenced entries and some admitted entries. That case is not a rejection of the whole batch. Each fenced entry keeps its result slot with `PartitionMoved`.
+A batch with some fenced entries and some admitted entries is not rejected as a unit. Each fenced entry has `PartitionMoved` in its result slot.
 
 ## Order And Durability
 
 `ReplicateEntries` reduces the proposal overhead and the transport overhead. It does not bypass the normal Raft rules or WAL rules. The WAL is the write-ahead log.
 
-The important guarantees are:
+`ReplicateEntries` gives five guarantees.
 
 - All the entries have one target partition.
 - The auto entries commit before Kommander proposes a manual group at the end.
@@ -269,22 +262,22 @@ The important guarantees are:
 - The `LogIndex` value of each entry identifies the committed log order.
 - Each follower receives ordinary typed `RaftLog` records. They arrive through the same restore callback and replication callback.
 
-The same scheduler settings control the WAL sync behavior for these writes and for the other writes:
+The same scheduler settings control the WAL sync behavior for these writes and for the other writes.
 
 - `WalGroupCommitLingerMs`
 - `MaxWalGroupBatchPartitions`
 - `MaxWalBatchSize`
 - `WriteIOThreads`.
 
-A `ReplicateEntries` call with auto-commit entries only is one proposal. A batch with a manual suffix is two proposals. The auto group commits first. Kommander then proposes the manual group. The WAL writes can still coalesce with other work through the scheduler. One fsync across both groups is not guaranteed. An fsync is a durable flush to disk.
+A `ReplicateEntries` call with auto-commit entries only is one proposal. A batch with a manual suffix is two proposals. The auto group commits first. Kommander then proposes the manual group. The WAL writes can coalesce with other work through the scheduler. However, one fsync across both groups is not guaranteed. An fsync is a durable flush to disk.
 
 ## When Not To Use It
 
-Continue with `ReplicateLogs` in these conditions:
+Continue with `ReplicateLogs` in these conditions.
 
 - All the payloads share one type.
 - All the payloads share one fate.
-- One result for the whole proposal is sufficient.
+- One result for the proposal is sufficient.
 - The simpler API is easier to read.
 
 Do not use one `ReplicateEntries` call for several independent manual transactions. There is one manual group at the end. Therefore, there is one manual ticket.

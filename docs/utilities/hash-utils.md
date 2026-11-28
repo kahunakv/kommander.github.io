@@ -1,10 +1,10 @@
 # Hash Utilities
 
-Use `HashUtils` when your service needs a hash that is the same in every process. The default .NET `string.GetHashCode` gives a different value in each process, so two nodes can disagree about where a key belongs. The `HashUtils` functions give the same value in every process and after every restart.
+Use `HashUtils` when your service needs a hash that is stable across processes. The default .NET `string.GetHashCode` gives a different value in each process. This means that two nodes can disagree about where a key belongs. The `HashUtils` functions give the same value in all processes, and the value doesn't change after a restart.
 
-Kommander uses these helpers itself. It derives a node id from the node name with `SmallSimpleHash` when `NodeId` is `0`. Its partition routing table also hashes keys with `HashUtils`. To route a key to a Kommander partition, call `raft.GetPartitionKey(key)` instead. Use `HashUtils` directly for your own bucketing, sharding, or storage keys.
+Kommander uses these helpers itself. It derives a node id from the node name with `SmallSimpleHash` when `NodeId` is `0`. Its partition routing table also hashes keys with `HashUtils`. To route a key to a Kommander partition, call `raft.GetPartitionKey(key)` instead. Use `HashUtils` directly for your own bucketing and sharding. It also works for storage keys.
 
-`HashUtils` provides xxHash-based helpers and jump consistent hashing:
+`HashUtils` provides xxHash-based helpers and jump consistent hashing.
 
 ```csharp
 int nodeId = HashUtils.SmallSimpleHash("node-1");

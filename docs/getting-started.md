@@ -4,13 +4,13 @@ sidebar_position: 2
 
 # Getting Started
 
-This page takes you from an empty project to three local nodes that form a cluster and replicate one command. At the end, you know the parts that every Kommander node needs, and where your own code connects to them. Use it to check your setup. Then continue to the guides to design a real service.
+This page takes you from an empty project to three local nodes that form a cluster and replicate one command. At the end, you know the parts that a Kommander node needs, and where your own code connects to them. Use it to check your setup. Then continue to the guides to design a real service.
 
 :::tip Complete application tutorial
-For a full service, read [Advanced Tutorial: Build A Replicated Key/Value Service](guides/advanced-replicated-simpledb.md). It covers a three-node service, partition routing, leader redirects, durable application state, recovery, and failure testing.
+For a full service, read [Advanced Tutorial: Build A Replicated Key/Value Service](guides/advanced-replicated-simpledb.md). It adds the parts that a real service needs, for example partition routing and recovery after failures.
 :::
 
-Create an ASP.NET Core project and install Kommander from NuGet. Kommander targets .NET 8 and .NET 10:
+Create an ASP.NET Core project and install Kommander from NuGet. Kommander targets .NET 8 and .NET 10.
 
 ```shell
 dotnet new web -n KommanderDemo
@@ -18,7 +18,7 @@ cd KommanderDemo
 dotnet add package Kommander
 ```
 
-Or install the package with the NuGet Package Manager Console:
+You can also install the package with the NuGet Package Manager Console.
 
 ```powershell
 Install-Package Kommander
@@ -26,11 +26,11 @@ Install-Package Kommander
 
 ## Minimal Node
 
-This example runs one node in each process, with static discovery, RocksDB storage, and gRPC communication. A node needs a host because its peers call it over the network, so the example also runs a small ASP.NET Core server.
+This example puts one node in each process. Peers call a node over the network. This means that each process also hosts a small ASP.NET Core server.
 
 This sample does not build a database by itself. It shows the minimum pieces needed to join a Raft cluster and replicate one application command. The command is just bytes plus a string `type`; your service decides how to decode and apply it.
 
-Before reading the code, keep these roles in mind:
+The code below uses these parts, and each one has a single role.
 
 - `RaftConfiguration` names this node and tells other nodes how to reach it.
 - `StaticDiscovery` lists the peer nodes in the cluster.
@@ -53,7 +53,7 @@ flowchart LR
     Restore --> State
 ```
 
-Replace the contents of `Program.cs`:
+Replace the contents of `Program.cs` with this code.
 
 ```csharp
 using System.Text;
@@ -169,12 +169,12 @@ await app.WaitForShutdownAsync();
 ```
 
 :::warning Local demo only
-This sample sends Raft traffic in cleartext and does not authenticate peers, so it binds to loopback only. Anything that can reach an unauthenticated node can forge log entries and votes. Before you leave one machine, follow [Security And Authentication](guides/security-and-authentication.md) and keep the default `GrpcScheme` of `https://`.
+This sample sends Raft traffic in cleartext and does not authenticate peers. For this reason, it binds to loopback only. Anything that can reach an unauthenticated node can forge log entries and votes. Before you leave one machine, follow [Security And Authentication](guides/security-and-authentication.md) and keep the default `GrpcScheme` of `https://`.
 :::
 
 ## Run Three Nodes
 
-A majority of the nodes must be up before the cluster can elect a leader, so one node alone cannot finish `JoinCluster`. Start each node in its own terminal, within 60 seconds:
+A majority of the nodes must be up before the cluster can elect a leader. This means that one node alone can't finish `JoinCluster`. Start each node in a separate terminal within 60 seconds.
 
 ```shell
 dotnet run -- 1 8001 localhost:8002 localhost:8003
@@ -188,21 +188,21 @@ dotnet run -- 2 8002 localhost:8001 localhost:8003
 dotnet run -- 3 8003 localhost:8001 localhost:8002
 ```
 
-Until the peers are up, each node logs `JoinCluster: waiting for initialization` and connection errors. Once the cluster forms, the node that leads partition `1` prints the following:
+Until the peers are up, each node logs `JoinCluster: waiting for initialization` and connection errors. Once the cluster forms, the node that leads partition `1` prints two lines.
 
 ```text
 Committed log #1
 Applied 1: 1 Greeting Hello from Kommander
 ```
 
-The two other nodes print the leader that they found, and they apply the same entry:
+The two other nodes print the leader that they found, and they apply the same entry.
 
 ```text
 Partition 1 is led by localhost:8001
 Applied 1: 1 Greeting Hello from Kommander
 ```
 
-The node that leads partition `1` runs this sequence:
+The diagram shows the calls on the node that leads partition `1`.
 
 ```mermaid
 sequenceDiagram
@@ -230,21 +230,21 @@ sequenceDiagram
     end
 ```
 
-A node that does not lead partition `1` replicates nothing. In a real service, route the client request to the endpoint that `WaitForLeader` returns, or let clients retry against another node. `AmILeader` reports what this node believes, so a former leader can still answer `true` for a short time. It cannot commit a write, because a write needs a quorum. See [Leadership](guides/replicating-logs.md#leadership) for reads.
+A node that does not lead partition `1` doesn't replicate the command. In a real service, route the client request to the endpoint that `WaitForLeader` returns, or let clients retry against another node. `AmILeader` returns what this node believes. This means that a former leader can answer `true` for a short time. However, it can't commit a write. A write needs a quorum. See [Leadership](guides/replicating-logs.md#leadership) for reads.
 
 `JoinCluster` waits for the system partition to commit the partition map and to start the user partitions. `RaftConfiguration.JoinTimeout`, 60 seconds by default, always limits that wait and throws a `TimeoutException`. A cancellation token that you pass can end the wait sooner.
 
 ## Stop A Node
 
-Press Ctrl+C. The sample stops without changing the cluster roster, so the node remains a member and the cluster still counts it toward the quorum. Start it again with the same command, and `OnLogRestored` redelivers the committed entries that follow the last checkpoint. If a node stays down longer than `DeadMemberEvictionGrace`, 10 minutes by default, the cluster can evict it.
+Press Ctrl+C. The sample stops, and the cluster roster doesn't change. This means that the node remains a member, and the cluster counts it toward the quorum. Start it again with the same command, and `OnLogRestored` redelivers the committed entries that follow the last checkpoint. If a node is down longer than `DeadMemberEvictionGrace`, 10 minutes by default, the cluster can evict it.
 
-`LeaveCluster` is different, so do not use it for a routine restart:
+`LeaveCluster` tries to remove the node from the cluster roster. Don't use it for a routine restart.
 
 ```csharp
 await raft.LeaveCluster(dispose: true);
 ```
 
-It first tries to commit the removal of this node from the roster, and then stops timers, partition executors, transport dispatch, and fair WAL schedulers. It stops the node even if the removal did not commit. Call it when the node leaves the cluster for good. See [Graceful Leave And Decommission](guides/dynamic-cluster-membership.md#graceful-leave-and-decommission).
+It first tries to commit the removal of this node from the roster. Then it stops the background work of the node, for example its timers and partition executors. It stops the node even if the removal did not commit. Call it when the node leaves the cluster for good. See [Graceful Leave And Decommission](guides/dynamic-cluster-membership.md#graceful-leave-and-decommission).
 
 ## Next Steps
 

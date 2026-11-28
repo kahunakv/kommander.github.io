@@ -1,32 +1,26 @@
 # Partitioned Metadata
 
-Use Kommander to build metadata services where each tenant, resource, or namespace key routes to a Raft partition.
+Use Kommander to build metadata services where each key, for example a tenant ID, routes to a Raft partition.
 
-In this recipe, "metadata" means small control-plane data your service uses to make decisions: where a resource lives, who owns it, how traffic is routed, or which node should serve it.
+In this recipe, "metadata" means small control-plane data that your service uses to make decisions, for example where a resource lives or which node should serve it.
 
 ## Problem
 
-Metadata services keep small records that every node must see in the same order:
-
-- tenant placement
-- resource ownership
-- service discovery metadata
-- shard maps
-- routing tables.
+Metadata services store small records that the nodes must see in the same order. Examples are tenant placement and shard maps.
 
 Your application defines the data model. Kommander orders and replicates the updates.
 
 ## When This Is a Good Fit
 
-Use this pattern when you have small, important records that are read often and updated through well-defined commands. It is a good fit for control-plane state, not large user documents or analytics data.
+Use this pattern when you have small, important records that are read often and updated through well-defined commands. It is a good fit for control-plane state. Large user documents and analytics data are a poor fit.
 
-Partitioning lets independent groups of metadata make progress separately. One tenant's metadata changes do not need to share the same Raft partition as every other tenant.
+Partitioning lets independent groups of metadata make progress separately. One tenant's metadata changes do not need to share a Raft partition with the other tenants.
 
 ## Kommander Pattern
 
-Choose a stable key and route it to a partition. The partition leader accepts metadata commands for that key range.
+Choose a stable key and route it to a partition. Metadata commands for that key range go to the partition leader.
 
-The key should describe the thing whose ordering matters. In the example below, all commands for one tenant/resource pair use the same key, so they route consistently.
+The key should describe the thing whose ordering matters. In the example below, all commands for one tenant/resource pair use the same key. This means that they always go to the same partition.
 
 ```csharp
 record AssignResource(string TenantId, string ResourceId, string Node);
@@ -50,7 +44,7 @@ if (!result.Success)
     return;
 ```
 
-`GetPartitionKey` hashes the part of the key before the final `/`, so every resource of one tenant routes to the same partition:
+`GetPartitionKey` hashes the part of the key before the final `/`. This means that all resources of one tenant route to the same partition.
 
 ```mermaid
 flowchart LR
@@ -65,9 +59,9 @@ flowchart LR
 
 ## Applying State
 
-Each node applies committed commands to its own metadata projection.
+Each node applies committed commands to a local metadata projection.
 
-A projection is your application's local read model. It might be a dictionary, a database table, or a set of indexes optimized for reads. Keep it in durable storage if you write checkpoints, because a restart redelivers only the entries after the last checkpoint.
+A projection is your application's local read model. It might be a dictionary or a database table. If you write checkpoints, keep it in durable storage. A restart redelivers only the entries after the last checkpoint.
 
 ```csharp
 raft.OnReplicationReceived += (partitionId, log) =>
@@ -81,7 +75,7 @@ raft.OnReplicationReceived += (partitionId, log) =>
 
 ## Reading State
 
-A replica applies a command some time after it commits, and `AmILeader` reports only what the node believes. A plain read of the local projection is fast, but it can be stale. When a read must see every committed write, confirm first:
+A replica applies a command some time after it commits, and `AmILeader` returns only what the node believes. A read of the local projection is fast, but it can be stale. When a read must be linearizable, confirm leadership first.
 
 ```csharp
 // On the leader. A read after a true result is linearizable.
@@ -95,7 +89,11 @@ On a follower, `ConfirmLocalApplicationAsync` returns `true` when the local proj
 
 ## What Your Application Owns
 
-Kommander gives you ordered metadata updates. Your application owns the metadata schema, validation rules, lookup APIs, secondary indexes, and any persistence used for projections.
+Kommander gives you ordered metadata updates. Your application owns the rest.
+
+- The metadata schema and the validation rules.
+- The lookup APIs and the secondary indexes.
+- The persistence of the projections.
 
 ## Notes
 

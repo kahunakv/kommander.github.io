@@ -1,8 +1,8 @@
 # Hosting Endpoints
 
-Raft nodes send messages to each other all the time: vote requests, heartbeats, and log entries. With a network transport, each node receives these messages through endpoints in its own ASP.NET Core host. Kommander supplies the route map. Your host must expose it.
+Raft nodes send messages to each other all the time, for example heartbeats and log entries. With a network transport, each node receives these messages through endpoints in the ASP.NET Core host of its process. Kommander supplies the route map. Your host must expose it.
 
-If a node does not map the routes, the other nodes cannot reach it. The node then receives no vote requests, no heartbeats, and no log entries.
+If a node does not map the routes, the other nodes cannot reach it. The node then receives no Raft messages at all.
 
 ```mermaid
 flowchart LR
@@ -17,9 +17,9 @@ flowchart LR
     CA -->|"Votes, heartbeats, log entries"| RB
 ```
 
-Choose one transport and use it on every node. Map its routes in each process, as this page shows. For tests that run all the nodes in one process, use the in-memory transport. It needs no routes.
+Choose one transport and use it on all nodes. Map its routes in each process, as this page shows. For tests that run all the nodes in one process, use the in-memory transport. It needs no routes.
 
-The routes find the node through dependency injection, so register it as `IRaft` and start `JoinCluster` from the host:
+The routes find the node through dependency injection. Register the node as `IRaft`, and start `JoinCluster` from the host.
 
 ```csharp
 builder.Services.AddSingleton<IRaft>(services =>
@@ -47,7 +47,7 @@ public sealed class RaftNodeService(IRaft raft) : BackgroundService
 ```
 
 :::warning Authenticate your nodes
-`NodeAuthenticationMode` defaults to `Disabled`. Anything that can reach these routes can then send log entries, votes, snapshots, and membership changes. Outside a loopback demo, configure `SharedSecret` or `MutualTls`. See [Security And Authentication](security-and-authentication.md).
+`NodeAuthenticationMode` defaults to `Disabled`. Anything that can reach these routes can then send Raft messages, for example log entries or membership changes. Outside a loopback demo, configure `SharedSecret` or `MutualTls`. See [Security And Authentication](security-and-authentication.md).
 :::
 
 ## gRPC
@@ -62,17 +62,17 @@ app.MapGrpcRaftRoutes();
 app.Run();
 ```
 
-Use both helpers. `AddKommanderGrpc()` configures the server and applies `GrpcMaxMessageBytes` when the registered `IRaft` is available. `MapGrpcRaftRoutes()` maps the service and verifies its receive limit before the endpoint is built. If a host uses plain `AddGrpc()`, route mapping raises the Raft service limit when possible and logs a warning. If custom service wiring leaves the effective limit below `GrpcMaxMessageBytes`, Kommander logs an error; full batch frames can otherwise fail with gRPC `ResourceExhausted` and force replication streams to reconnect.
+Use both helpers. `AddKommanderGrpc()` configures the server and applies `GrpcMaxMessageBytes` when the registered `IRaft` is available. `MapGrpcRaftRoutes()` maps the service and verifies its receive limit before the endpoint is built. If a host uses only `AddGrpc()`, route mapping raises the Raft service limit when possible and logs a warning. If custom service wiring leaves the effective limit below `GrpcMaxMessageBytes`, Kommander logs an error; full batch frames can otherwise fail with gRPC `ResourceExhausted` and force replication streams to reconnect.
 
-Use `GrpcCommunication` on the `RaftManager`:
+Use `GrpcCommunication` on the `RaftManager`.
 
 ```csharp
 ICommunication communication = new GrpcCommunication();
 ```
 
-`GrpcScheme` defaults to `https://`, so each node must serve TLS on the port that it advertises. Give Kestrel a certificate on that port.
+`GrpcScheme` defaults to `https://`. This means that each node must serve TLS on the port that it advertises. Give Kestrel a certificate on that port.
 
-For a local demo without TLS, set `GrpcScheme = "http://"` and give the port an HTTP/2-only endpoint. Kestrel's default endpoint speaks HTTP/1.1 only when it has no TLS, and gRPC then fails to connect:
+For a local demo with cleartext gRPC, set `GrpcScheme = "http://"` and give the port an HTTP/2-only endpoint. If there is no TLS, Kestrel's default endpoint speaks only HTTP/1.1, and gRPC then fails to connect.
 
 ```csharp
 builder.WebHost.ConfigureKestrel(kestrel =>
@@ -89,15 +89,15 @@ app.MapRestRaftRoutes();
 app.Run();
 ```
 
-Use `RestCommunication` on the `RaftManager`:
+Use `RestCommunication` on the `RaftManager`.
 
 ```csharp
 ICommunication communication = new RestCommunication();
 ```
 
-For REST, configure `HttpScheme`, `HttpTimeout`, and `HttpVersion` on `RaftConfiguration`. `HttpScheme` defaults to `https://`. Kommander refuses `http://` at startup while `TransportSecurity.RequireTls` is `true`, its default. `RequireTls` is a safety option: turn it off only for a local demo, because Raft traffic then travels in cleartext. For the transport authentication and the TLS settings, see [Security And Authentication](security-and-authentication.md).
+For REST, set `HttpScheme` and `HttpTimeout` on `RaftConfiguration`. `HttpVersion` is also available. `HttpScheme` defaults to `https://`. While `TransportSecurity.RequireTls` is `true`, its default, the `RaftManager` constructor throws a `RaftException` for an `http://` scheme. `RequireTls` is a safety option. Turn it off only for a local demo. With it off, Raft traffic can travel in cleartext. For the transport authentication and the TLS settings, see [Security And Authentication](security-and-authentication.md).
 
-`MapRestRaftRoutes` maps these protocol endpoints. A proxy or an allowlist in front of a node must pass all of them:
+`MapRestRaftRoutes` maps these protocol endpoints. A proxy or an allowlist in front of a node must pass all of them.
 
 | Method | Route |
 | --- | --- |

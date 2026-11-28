@@ -6,9 +6,9 @@ A merge reverses a split from [Splitting Hot Tenant Ranges](splitting-hot-tenant
 
 ## Problem
 
-After a scale event, promotion, migration, or temporary traffic spike, a cluster can be left with many lightly used partitions.
+After a temporary traffic spike or a migration, a cluster can be left with many lightly used partitions.
 
-That usually means:
+Each extra partition adds overhead.
 
 - extra leaders to monitor
 - more partition-local workers or caches
@@ -17,7 +17,7 @@ That usually means:
 
 ## When This Is a Good Fit
 
-Use this pattern when:
+Use this pattern in these cases.
 
 - adjacent hash-range partitions are both quiet
 - a previous split is no longer justified
@@ -46,7 +46,7 @@ if (!merged.Success)
 The source partition enters `Draining` and is then removed, and Kommander deletes its WAL. The survivor remains the active partition for the combined hash range. `Draining` is a state in the partition map. It does not mean that data moved, and the second phase starts right after the first commits.
 
 :::warning Move your state before you merge
-No log entries move to the survivor, and the merge calls no state-transfer hook. After the merge, nothing can replay the source partition's log. Before you merge, make the source partition's state durable where the survivor can use it, or propose it again into the survivor.
+No log entries move to the survivor, and the merge calls no state-transfer hook. After the merge, the source partition's log can't be replayed. Before you merge, make the source partition's state durable where the survivor can use it, or propose it again into the survivor.
 :::
 
 ```mermaid
@@ -68,12 +68,12 @@ flowchart LR
 
 ## Applying State
 
-After the merge:
+After the merge, your application has four tasks.
 
-1. refresh the partition map
-2. stop routing new requests to the removed source partition
-3. route again any request that fails. A write to the survivor with an old `expectedGeneration` returns `PartitionMoved`, and a write to the removed source throws a `RaftException`
-4. start serving the source range from the state that you moved before the merge.
+1. Refresh the partition map.
+2. Stop routing new requests to the removed source partition.
+3. Route again any request that fails. A write to the survivor with an old `expectedGeneration` returns `PartitionMoved`, and a write to the removed source throws a `RaftException`.
+4. Start serving the source range from the state that you moved before the merge.
 
 ```csharp
 raft.OnPartitionMapChanged += ranges =>
@@ -83,11 +83,11 @@ raft.OnPartitionMapChanged += ranges =>
 };
 ```
 
-If the application keeps per-partition projections or workers, this is the point to stop the source partition's workers and to start using the state that you moved.
+If the application has per-partition projections or workers, this is the point to stop the source partition's workers and to start using the state that you moved.
 
 ## What Your Application Owns
 
-Kommander coordinates the replicated merge. Your application still owns:
+Kommander coordinates the replicated merge. Your application owns the rest.
 
 - deciding that the partitions are quiet enough to merge
 - ensuring the right node initiates the merge

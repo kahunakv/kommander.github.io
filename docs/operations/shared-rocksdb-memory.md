@@ -2,26 +2,26 @@
 
 Some applications embed Kommander and also use RocksDB for their own local data. Kahuna is a typical example. One process can host a Kommander `RocksDbWAL` and an application RocksDB database. The WAL is the write-ahead log.
 
-Without coordination, those two databases use separate RocksDB memory resources. One process can then hold two block caches. The memtable memory of each database also grows separately.
+If the two databases aren't coordinated, they use separate RocksDB memory resources. One process can then hold two block caches. The memtable memory of each database also grows separately.
 
-`RocksDbSharedResources` lets the host create one shared bundle of RocksDB memory. The host passes the bundle to the `RocksDbWAL` of Kommander and to its own RocksDB database. This reduces the duplicate memory overhead. It does not merge the databases. It does not change the WAL format.
+`RocksDbSharedResources` lets the host create one shared bundle of RocksDB memory. The host passes the bundle to the `RocksDbWAL` of Kommander and to the RocksDB database of the host. This reduces the duplicate memory overhead. It does not merge the databases. It does not change the WAL format.
 
 <ArchDiagram
   group="One host process"
   sources={[{label: 'Kommander RocksDbWAL', icon: 'log'}, {label: 'Host RocksDB database', icon: 'database'}]}
   hub={{label: 'RocksDbSharedResources', icon: 'layers'}}
   targets={[{label: 'Block cache', sub: '(one LRU cache of totalBytes)', icon: 'chip'}, {label: 'Write-buffer manager', sub: '(memtableBudgetBytes)', icon: 'chip'}]}
-  title="The Kommander RocksDbWAL and the host RocksDB database in one process both borrow RocksDbSharedResources, which holds one LRU block cache and one write-buffer manager. Their on-disk files stay separate."
+  title="The Kommander RocksDbWAL and the host RocksDB database in one process both borrow RocksDbSharedResources. The bundle contains one LRU block cache and one write-buffer manager. Their on-disk files stay separate."
 />
 
-The bundle also helps a node that runs only `RocksDbWAL`. Without a bundle, no budget bounds the memory of the WAL's table readers, and it grows with live SST bytes. With a bundle, that memory moves under the block cache budget.
+The bundle also helps a node that uses only `RocksDbWAL`. If there is no bundle, no budget bounds the memory of the WAL's table readers, and that memory grows with live SST bytes. With a bundle, that memory moves under the block cache budget.
 
-The feature is opt-in. `RocksDbWAL` behaves as before if you pass no shared resources. Use the feature when your process runs the `RocksDbWAL` of Kommander, the total memory usage matters, and either of these is true:
+The feature is opt-in. `RocksDbWAL` behaves as before if you pass no shared resources. Use the feature when your process uses the `RocksDbWAL` of Kommander and the total memory usage matters. One of these two conditions must also be true.
 
-- The same process also opens another RocksDB database, and you want one budget for the cache and the memtables instead of independent RocksDB budgets.
+- The same process also opens another RocksDB database, and you want one budget for the cache and the memtables of both databases.
 - The WAL is the only database, and you want to bound its table-reader memory.
 
-The budget is a target, not a hard limit. The block cache is deliberately soft, and the write-buffer manager does not stall writes, so usage can go above the budget. Kommander chooses this because a hard limit would surface as write errors or stalls when a database that shares the budget flushes a memtable.
+The budget is a target. The block cache is deliberately soft, and the write-buffer manager does not stall writes. This means that usage can go above the budget. Kommander chooses this because a hard limit would surface as write errors or stalls when a database that shares the budget flushes a memtable.
 
 It does not apply to `SqliteWAL` or to `InMemoryWAL`. Do not use this feature to share data between the databases. It covers the in-process RocksDB memory objects only.
 
@@ -31,14 +31,14 @@ It does not apply to `SqliteWAL` or to `InMemoryWAL`. Do not use this feature to
 | --- | --- | --- |
 | Block cache | Yes | One RocksDB LRU block cache applies to the WAL column families of Kommander and to the host database. |
 | Write-buffer manager | Yes | One native RocksDB write-buffer manager accounts for the memtable memory of the databases that share it. |
-| WAL table-reader index/filter blocks | Yes, for Kommander's WAL | When shared resources are passed to `RocksDbWAL`, Kommander charges shard index/filter blocks to the shared block cache instead of leaving them as unbounded table-reader memory. |
+| WAL table-reader index/filter blocks | Yes, for Kommander's WAL | When shared resources are passed to `RocksDbWAL`, Kommander charges shard index/filter blocks to the shared block cache, and they no longer count as unbounded table-reader memory. |
 | RocksDB background environment | Already shared | The default process environment of RocksDB is already common in the process. |
 | On-disk data | No | The Kommander WAL files and the host database files stay separate. |
-| Raft behavior | No | The replication, the recovery, the snapshots, and the wire behavior do not change. |
+| Raft behavior | No | Raft behavior doesn't change, for example the replication or the recovery. |
 
 ## Basic Usage
 
-Create the bundle one time in the composition root of the host application:
+Create the bundle one time in the composition root of the host application.
 
 ```csharp
 using Kommander.WAL;
@@ -57,7 +57,7 @@ IWAL wal = new RocksDbWAL(
 );
 ```
 
-Then put the same `shared.BlockCache` and `shared.WriteBufferManagerHandle` into the RocksDB options of the host application. Do this before that database opens. The handle is a raw native pointer, so it needs a native call on the host's `DbOptions`:
+Then put the same `shared.BlockCache` and `shared.WriteBufferManagerHandle` into the RocksDB options of the host application. Do this before that database opens. The handle is a raw native pointer. It needs a native call on the host's `DbOptions`.
 
 ```csharp
 using RocksDbSharp;
@@ -74,12 +74,12 @@ There is no `RaftConfiguration` property for this feature. The host already sele
 
 ## Budget Size
 
-`CreateWithUnifiedBudget(totalBytes, memtableBudgetBytes)` creates two objects:
+`CreateWithUnifiedBudget(totalBytes, memtableBudgetBytes)` creates two objects.
 
 - one LRU block cache with the size `totalBytes`
 - one write-buffer manager with a memtable sub-budget of `memtableBudgetBytes`.
 
-The memtable budget is inside the total cache budget. Therefore, `memtableBudgetBytes` must be less than `totalBytes` or equal to it.
+The memtable budget is part of the total cache budget. Therefore, `memtableBudgetBytes` must be less than `totalBytes` or equal to it.
 
 The RocksDB memtable usage depends on the column families. The RocksDB WAL of Kommander uses several column families. A shared memtable budget that is too small can cause frequent flushes. It can also couple the write behavior of the host database to the WAL write path of Kommander.
 
@@ -89,12 +89,12 @@ If you see that coupling in the write path, share the block cache only in the ho
 
 The host owns `RocksDbSharedResources`.
 
-Obey these rules:
+Obey these five rules.
 
 1. Create the bundle before you open the databases that use it.
 2. Pass the bundle to `RocksDbWAL` through the constructor.
 3. Pass its cache and its write-buffer manager to each host RocksDB database before that database opens.
-4. Dispose every database that borrowed the bundle first.
+4. Dispose all databases that borrowed the bundle first.
 5. Dispose `RocksDbSharedResources` last.
 
 ```mermaid
@@ -114,11 +114,11 @@ sequenceDiagram
 
 `RocksDbWAL` borrows the bundle. It does not dispose it.
 
-An early disposal of the bundle must not cause a crash, because RocksDB keeps native shared references internally. It is still a usage error. The memory accounting can become misleading while the databases are still open.
+An early disposal of the bundle must not cause a crash. RocksDB has internal native shared references to the objects. However, an early disposal is a usage error. The memory accounting can become misleading while the databases are open.
 
 ## Observability
 
-`RocksDbSharedResources` gives these members:
+`RocksDbSharedResources` gives two members for observability.
 
 | Property | Meaning |
 | --- | --- |
@@ -129,11 +129,11 @@ To verify the sharing, watch `MemtableMemoryUsage` during a write through Komman
 
 Kommander also exports RocksDB WAL memory gauges through the `Kommander` meter. See [RocksDB WAL Health Gauges](./wal-diagnostics.md#rocksdb-wal-health-gauges) for the list.
 
-Read these with process RSS and the host database's own metrics. `raft.wal.block_cache_usage` can look large because it includes blocks used by every database that borrowed the cache; that is expected. The value that should shrink for Kommander's WAL after enabling shared resources is `raft.wal.table_readers_memory`, because index/filter blocks move under the shared cache budget.
+Read these with process RSS and the host database's own metrics. `raft.wal.block_cache_usage` can look large because it includes the blocks of all databases that borrowed the cache. That is expected. After you enable shared resources, `raft.wal.table_readers_memory` should shrink for Kommander's WAL. The index/filter blocks move under the shared cache budget.
 
 ## What Does Not Change
 
-Shared RocksDB memory does not change these items:
+Shared RocksDB memory does not change these seven items.
 
 - the Raft commit semantics
 - the WAL recovery behavior

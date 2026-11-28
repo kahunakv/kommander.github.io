@@ -1,31 +1,20 @@
 # Checkpointed Projections
 
-Use Kommander checkpoints when replay time and WAL growth start to become a real operational cost, and your projection already keeps its state in durable storage.
+Use Kommander checkpoints when replay time and WAL growth start to become a real operational cost, and your projection already stores its state durably.
 
 It fits services that keep a local read model in a small embedded store, or in memory with a persisted copy, and need faster recovery.
 
 ## Problem
 
-A projection can be correct and still become expensive to rebuild if a busy partition accumulates a long WAL history.
+A correct projection can become expensive to rebuild if a busy partition accumulates a long WAL history.
 
-Common symptoms:
-
-- node restart takes too long
-- restore callbacks replay a large amount of old history
-- WAL storage keeps growing even though older state is no longer useful
-- recovery time becomes harder to predict.
+Common symptoms are slow node restarts and restore callbacks that replay a large amount of old history. WAL storage can also grow after the older state is no longer useful, and recovery time becomes harder to predict.
 
 ## When This Is a Good Fit
 
 Use this pattern when your application state is naturally incremental and older history is less important than fast restore from a recent stable point.
 
-Good examples:
-
-- counters and quotas
-- tenant metadata indexes
-- job status tables
-- workflow summaries
-- leader-owned coordination state.
+Good examples are quota counters and job status tables.
 
 ## Kommander Pattern
 
@@ -71,10 +60,10 @@ flowchart LR
 ## Applying State
 
 :::warning A projection held only in memory loses state
-A restart redelivers only the entries after the last committed checkpoint, and a checkpoint carries no application data. An in-memory projection therefore restarts without everything below the checkpoint. Every replica must persist its projection, not only the leader, because a checkpoint commits on every replica.
+A restart redelivers only the entries after the last committed checkpoint, and a checkpoint contains no application data. This means that an in-memory projection loses everything below the checkpoint when the node restarts. A checkpoint commits on all replicas. For this reason, the followers must persist their projections, as the leader does.
 :::
 
-Use one deterministic handler for both callbacks. A restart can redeliver an entry that the store already holds, so the store must skip it:
+Use one deterministic handler for both callbacks. A restart can redeliver an entry that is already in the store. The store must skip that entry.
 
 ```csharp
 Task<bool> Apply(int partitionId, RaftLog log)
@@ -89,11 +78,11 @@ raft.OnReplicationReceived += Apply;
 raft.OnLogRestored += Apply;
 ```
 
-If your store flushes in the background, configure [`ApplicationDurabilityProvider`](../operations/wal-commit-durability.md#application-durability-floor). It moves replay and compaction to the point your store reached. It is a safety option: if it reports a point above what your store really holds, you lose those entries.
+If your store flushes in the background, configure [`ApplicationDurabilityProvider`](../operations/wal-commit-durability.md#application-durability-floor). It moves replay and compaction to the point your store reached. It is a safety option. If it returns a point above the data that your store really contains, you lose those entries.
 
 ## What Your Application Owns
 
-Kommander records the checkpoint entry. Your application still owns:
+Kommander records the checkpoint entry. Your application owns the rest.
 
 - the projection structure
 - the rule for deciding when a checkpoint is worth writing
@@ -102,8 +91,8 @@ Kommander records the checkpoint entry. Your application still owns:
 
 ## Notes
 
-- Do not checkpoint after every command unless you have measured a real need.
-- Good checkpoint moments are batch boundaries, closed workflow stages, or periodic milestones.
-- If you never write checkpoints, compaction reclaims nothing, unless a snapshot install sets a checkpoint.
+- Do not checkpoint per command unless you have measured a real need.
+- Good checkpoint moments are batch boundaries or closed workflow stages.
+- Compaction needs a checkpoint. If you don't write checkpoints, compaction can reclaim space only after a snapshot install sets a checkpoint.
 - After compaction, a new or lagging replica can catch up only from a snapshot. Register an `IRaftPartitionStateTransfer` that exports and imports your projection. See [Snapshot Installation](../operations/snapshot-installation.md#implement-the-partition-state-transfer).
 - Checkpointing helps restore and storage behavior, but it does not replace correct replay logic.

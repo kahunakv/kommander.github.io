@@ -2,9 +2,9 @@
 
 Kommander is an embedded Raft runtime for .NET services.
 
-At a high level, it keeps the same ordered log on several nodes. Your application proposes changes, Kommander replicates those changes through Raft, and every node applies committed entries in the same order.
+At a high level, it stores the same ordered log on several nodes. Your application proposes changes, and Kommander replicates them through Raft. The nodes apply committed entries in the same order.
 
-Kommander is also partitioned: each user partition is its own Raft group with its own leader and log. A node can lead one partition and follow another, which spreads coordination work across the cluster.
+Kommander is also partitioned. Each user partition is a separate Raft group with a separate leader and log. A node can lead one partition and follow another, which spreads coordination work across the cluster.
 
 ```mermaid
 flowchart TB
@@ -38,26 +38,26 @@ flowchart TB
     N1 <--> N2 <--> N3
 ```
 
-Large partition counts are handled with a shared executor pool and hot-set leader checks, so idle partitions do not each require a dedicated thread or high-frequency timer work. See [Partition Scaling](../operations/partition-scaling.md).
+Large partition counts use a shared executor pool and hot-set leader checks. This means that an idle partition doesn't need a dedicated thread or high-frequency timer work. See [Partition Scaling](../operations/partition-scaling.md).
 
-By default, every user partition is replicated to every committed voter. When `ReplicationFactor` is set, each user partition can instead record a smaller replica set in the committed partition map. Quorum (the majority of voters that must store an entry before it commits), elections, and leadership are then scoped to that partition's voter replicas. See [Replica Placement](../guides/replica-placement.md).
+By default, user partitions are replicated to all committed voters. When `ReplicationFactor` is set, each user partition can record a smaller replica set in the committed partition map. Quorum (the majority of voters that must store an entry before it commits), elections, and leadership are then scoped to that partition's voter replicas. See [Replica Placement](../guides/replica-placement.md).
 
 ## Main Components
 
 | Component | Role |
 | --- | --- |
-| `RaftManager` | Main `IRaft` implementation. Owns partitions, adapters, schedulers, timers, membership, and lifecycle. |
+| `RaftManager` | Main `IRaft` implementation. Owns the node-wide resources, such as the partitions and the adapters, and controls the lifecycle. |
 | `RaftPartition` | Per-partition wrapper around the Raft state machine and executor. |
-| `RaftPartitionExecutor` | Serial owner for one partition's operations. Client proposals, transport messages, timers, and WAL completions are processed one at a time. |
-| `RaftPartitionStateMachine` | The Raft protocol logic: elections, replication, commit, rollback, backfill, and follower append handling. |
-| `RaftSystemCoordinator` | Owns system partition behavior, including partition maps, dynamic membership, splits, merges, and system configuration. |
-| `RaftWriteAhead` | Facade over `IWAL` for recovery, propose, commit, rollback, follower append, checkpoint, and compaction work. |
-| `IWAL` | Write-ahead log (WAL) adapter that stores the Raft log. Kommander ships RocksDB, SQLite, and in-memory implementations. The external `SolariumDb.Kommander` package supplies `SolariumWAL`. Durability depends on the adapter and its sync setting: `InMemoryWAL` does no fsync, and a durable adapter with `syncWrites: false` can lose acknowledged writes in a crash. |
-| `ICommunication` | Node-to-node transport. Kommander ships gRPC, REST, and in-memory transports. |
+| `RaftPartitionExecutor` | Serial owner for one partition's operations. It processes each input one at a time, for example a client proposal or a WAL completion. |
+| `RaftPartitionStateMachine` | The Raft protocol logic, for example elections and replication. |
+| `RaftSystemCoordinator` | Owns system partition behavior, for example the partition map and dynamic membership. |
+| `RaftWriteAhead` | Facade over `IWAL` for the WAL work of a partition, from recovery to compaction. |
+| `IWAL` | Write-ahead log (WAL) adapter that stores the Raft log. Kommander ships implementations for RocksDB and SQLite, and an in-memory implementation for tests. The external `SolariumDb.Kommander` package supplies `SolariumWAL`. Durability depends on the adapter and its sync setting: `InMemoryWAL` does no fsync, and a durable adapter with `syncWrites: false` can lose acknowledged writes in a crash. |
+| `ICommunication` | Node-to-node transport. Kommander ships gRPC and REST transports, and an in-memory transport for tests. |
 | `IDiscovery` | Bootstrap/contact discovery. With dynamic membership, discovery is not the authority for who can vote. |
 | `FairReadScheduler` / `FairWalScheduler` | Fair schedulers that move blocking WAL reads and writes away from the partition execution path. |
-| `RaftTimerService` | Periodically injects leadership, heartbeat, discovery, and maintenance work. |
-| `RaftTransportDispatcher` | Sends outbound protocol messages without mutating partition state directly. |
+| `RaftTimerService` | Periodically injects timed work, for example heartbeats and leadership checks. |
+| `RaftTransportDispatcher` | Sends outbound protocol messages. It doesn't mutate partition state directly. |
 
 ```mermaid
 flowchart LR
@@ -76,28 +76,28 @@ flowchart LR
 
 ## Startup Flow
 
-When a node starts:
+A node starts in five steps.
 
-1. the application constructs a `RaftManager`; its timers start, but they skip their work until the node joins
-2. `JoinCluster` registers the node through discovery or contacts seeds, starts the schedulers and the system partition, and user partitions start from the committed partition map
-3. each partition restores its WAL
-4. committed entries are replayed through `OnLogRestored`
-5. leaders are elected per partition.
+1. The application constructs a `RaftManager`. Its timers start, but they skip their work until the node joins.
+2. `JoinCluster` registers the node through discovery or contacts seeds, and it starts the schedulers and the system partition. The user partitions start from the committed partition map.
+3. Each partition restores its WAL.
+4. Committed entries are replayed through `OnLogRestored`.
+5. Leaders are elected per partition.
 
-When dynamic membership is used, a new node joins as a learner first. A learner receives the log but does not vote. It catches up before it is promoted to voter, so the existing quorum is not weakened during catch-up.
+When dynamic membership is used, a new node joins as a learner first. A learner receives the log but does not vote. It catches up before it is promoted to voter. This means that the existing quorum is not weakened during catch-up.
 
 If a node was evicted while it was restarting or partitioned, it can automatically rejoin when `EnableAutoRejoin` is enabled. The node goes through the same learner catch-up and promotion path as an ordinary join.
 
 ## Write Flow
 
-For a normal `ReplicateLogs` call:
+A normal `ReplicateLogs` call takes six steps.
 
-1. the application calls the leader for the target partition
-2. the leader assigns the next log index and current term
-3. the leader writes the proposed entry to its own WAL and, by default, sends `AppendLogs` at the same time (`FanOutBeforeLocalWrite`)
-4. followers write the entry to their WALs and acknowledge it
-5. the leader commits once its own write is done and a quorum has acknowledged
-6. committed entries are delivered to `OnReplicationReceived`.
+1. The application calls the leader for the target partition.
+2. The leader assigns the next log index and the current term.
+3. The leader writes the proposed entry to the local WAL. By default, it sends `AppendLogs` at the same time (`FanOutBeforeLocalWrite`).
+4. Followers write the entry to their WALs and acknowledge it.
+5. The leader commits once the local write is done and a quorum has acknowledged.
+6. Committed entries are delivered to `OnReplicationReceived`.
 
 For the same path through the runtime components, read [Request Flow](../internals.md#request-flow). For the storage steps, read [Leader Write Path](../internals/wal.md#leader-write-path).
 
@@ -124,21 +124,21 @@ sequenceDiagram
 
 With `autoCommit: true`, the leader commits as soon as quorum is reached. With `autoCommit: false`, the caller uses the returned proposal ticket with `CommitLogs` or `RollbackLogs`.
 
-When a newly elected leader inherits prior-term entries above its local commit frontier, Kommander holds leadership unpublished until an internal promotion barrier (a no-op entry from the new term) commits and the inherited entries have been drained into the application state machine. That prevents a node from advertising itself as leader while its local projection is still behind.
+When a newly elected leader inherits prior-term entries above its local commit frontier, the new leader doesn't publish its leadership until an internal promotion barrier (a no-op entry from the new term) commits and the inherited entries are drained into the application state machine. That prevents a node from advertising itself as leader while its local projection is behind.
 
 ## Restore Flow
 
 The WAL is the source of truth after a restart, for whatever the adapter made durable. See the `IWAL` row in [Main Components](#main-components).
 
-During restore:
+Restore takes seven steps.
 
-1. Kommander reads retained logs for the partition
-2. the contiguous WAL frontier and committed frontier are reconstructed
-3. the replay start moves to the application durability floor, the highest index your application reports as stored in its own durable storage, when `ApplicationDurabilityProvider` is configured
-4. proposed and rolled-back entries are ignored for application restore
-5. committed application entries are delivered through `OnLogRestored`
-6. system entries rebuild the partition map and membership state
-7. the partition becomes available for normal Raft operation.
+1. Kommander reads the retained logs for the partition.
+2. The contiguous WAL frontier and the committed frontier are reconstructed.
+3. When `ApplicationDurabilityProvider` is configured, the replay start moves to the application durability floor. The floor is the highest index that your application confirms as stored in its durable storage.
+4. Proposed and rolled-back entries are ignored for application restore.
+5. Committed application entries are delivered through `OnLogRestored`.
+6. System entries rebuild the partition map and the membership state.
+7. The partition becomes available for normal Raft operation.
 
 ```mermaid
 flowchart TD
@@ -157,18 +157,13 @@ flowchart TD
 
 Your application should treat `OnLogRestored` as the path that rebuilds local state from committed history.
 
-A partition whose log holds less than the node had acknowledged does not simply resume. See [Lost Acknowledged Entries](../internals/wal.md#lost-acknowledged-entries).
+A partition whose log is shorter than what the node acknowledged does not simply resume. See [Lost Acknowledged Entries](../internals/wal.md#lost-acknowledged-entries).
 
 ## System Partition
 
 Partition `0` is reserved for Kommander system state.
 
-It stores cluster-wide metadata such as:
-
-- the partition map
-- replica placement for user partitions
-- dynamic membership roster
-- split and merge lifecycle records.
+It stores cluster-wide metadata, for example the partition map and the replica placement of user partitions. It also stores the dynamic membership roster and the lifecycle records of splits and merges.
 
 Applications may also store small cluster-wide control state on partition `0` under their own log type. The `_RaftSystem` log type is reserved for Kommander. If those application entries are deltas, register `IRaftSystemStateTransfer` so compacted followers can be repaired with a whole-state snapshot.
 
@@ -176,17 +171,17 @@ Application data that belongs to normal workload partitions must use user partit
 
 The common rule is: anything that affects safety is committed through Raft. Partition ownership and cluster membership are not decided by local discovery snapshots or gossip.
 
-When a follower falls below a compaction floor, the point below which the leader has removed WAL entries, snapshot installation runs through the partition's single-writer executor and writes a durable checkpoint boundary before normal backfill resumes.
+When a follower falls below a compaction floor, the point below which the leader has removed WAL entries, snapshot installation goes through the partition's single-writer executor and writes a durable checkpoint boundary before normal backfill resumes.
 
 ## Pluggable Layers
 
-Kommander keeps three major layers pluggable:
+Kommander has three pluggable layers.
 
 - storage through `IWAL`
 - transport through `ICommunication`
 - bootstrap discovery through `IDiscovery`.
 
-That lets the same Raft runtime run in production over durable WALs and network transports, or inside deterministic tests with in-memory adapters.
+This means that the same Raft runtime works in production with durable WALs and network transports, and in deterministic tests with in-memory adapters.
 
 <ArchDiagram
   group="Kommander node"
@@ -202,7 +197,7 @@ That lets the same Raft runtime run in production over durable WALs and network 
     {label: 'ICommunication', sub: 'gRPC, REST, in-memory', icon: 'server'},
     {label: 'IDiscovery', sub: 'Bootstrap contacts', icon: 'chip'},
   ]}
-  title="The partitions of a Kommander node run through the RaftManager. The RaftManager uses three pluggable adapters: IWAL for storage, ICommunication for transport, and IDiscovery for bootstrap discovery."
+  title="The partitions of a Kommander node go through the RaftManager. The RaftManager uses three pluggable adapters. IWAL is for storage. ICommunication is for transport. IDiscovery is for bootstrap discovery."
 />
 
 ## Related Reading

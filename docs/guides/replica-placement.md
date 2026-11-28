@@ -1,14 +1,14 @@
 # Replica Placement
 
-Use replica placement when your cluster grows beyond a few nodes. By default, every voter stores every user partition, so each new node adds work to every partition and widens every quorum. With placement, each partition lives on a fixed number of nodes. A larger cluster then spreads the partitions across more machines, and each write still waits for a small quorum only.
+Use replica placement when your cluster grows beyond a few nodes. By default, all voters store all user partitions. This means that a new node adds work to all partitions and makes all quorums larger. With placement, each partition lives on a fixed number of nodes. A larger cluster then spreads the partitions across more machines, and a write waits only for a small quorum.
 
-Placement is opt-in. `ReplicationFactor = 0`, the default, keeps full replication on every voter. Full replication is simple, and it is a good fit for a small cluster. To turn placement on, set a replication factor on every node.
+Placement is opt-in. `ReplicationFactor = 0`, the default, means full replication on all voters. Full replication is simple, and it is a good fit for a small cluster. To turn placement on, set a replication factor on all nodes.
 
 The replication factor (RF) controls this behavior. For example, with `ReplicationFactor = 3`, each user partition range targets three voter replicas. A write to that range commits after a quorum of those replicas stores it. Therefore, the range uses a quorum of 2 from 3, even in a much larger cluster.
 
-Partition `0` is the system partition. It still replicates to all the nodes. Replica placement applies to user partition `1` and above.
+Partition `0` is the system partition. Placement doesn't apply to it, and it replicates to all the nodes. Replica placement applies to user partition `1` and above.
 
-The example below shows a five-node cluster with `ReplicationFactor = 3`:
+The example below shows a five-node cluster with `ReplicationFactor = 3`.
 
 ```mermaid
 flowchart LR
@@ -31,16 +31,16 @@ flowchart LR
 
 ## Cost Of Full Replication
 
-Full replication has these costs in a large cluster:
+In a large cluster, full replication has four costs.
 
-- Every node stores every range.
-- Every node runs every partition executor.
-- Every partition sends Raft traffic to every voter.
+- Each node stores all ranges.
+- Each node has an executor for each partition.
+- Each partition sends Raft traffic to all voters.
 - The quorum width grows with the cluster size.
 
 ## Enable The Replication Factor
 
-Set `ReplicationFactor` on every node:
+Set `ReplicationFactor` on all nodes.
 
 ```csharp
 RaftConfiguration configuration = new()
@@ -52,17 +52,17 @@ RaftConfiguration configuration = new()
 };
 ```
 
-`ReplicationFactor = 0` is the default. It means full replication. An existing partition map with no replica set also behaves as full replication. Therefore, an existing cluster continues to work.
+`ReplicationFactor = 0` is the default. It means full replication. A range in an existing partition map that doesn't list a replica set also uses full replication. Therefore, an existing cluster continues to work.
 
 Prefer an odd replication factor. RF 3 commits with 2 from 3. It tolerates the failure of one replica. RF 4 commits with 3 from 4. It also tolerates the failure of one replica only, but it pays for one more copy.
 
-The cluster can have fewer voters than the configured RF. Kommander then uses all the available voters for that range. The safety does not change. The range behaves as full replication. With `EnablePlacementRebalancer = true`, the planner tops it up as voters join and trims it once the cluster has more voters than the RF. With the rebalancer off, it stays fully replicated even after more voters join.
+The cluster can have fewer voters than the configured RF. Kommander then uses all the available voters for that range. The safety does not change. The range behaves as full replication. With `EnablePlacementRebalancer = true`, the planner tops it up as voters join and trims it once the cluster has more voters than the RF. With the rebalancer off, the range is fully replicated, even after more voters join.
 
-RF 1 is supported. A range with one committed voter can elect and commit by self-quorum even while learner or removing replicas exist beside it. Learners do not vote, cannot become leader, and do not raise the quorum size.
+RF 1 is supported. A range with one committed voter can elect and commit by self-quorum even while learner or removing replicas exist beside it. Learners do not vote and cannot become leader. They also do not raise the quorum size.
 
 ## Replica Roles
 
-Each `RaftPartitionRange` can include a `Replicas` list. Each replica records an endpoint, a node id, a role, and the generation of that role assignment.
+Each `RaftPartitionRange` can include a `Replicas` list. Each replica records an endpoint and a node id. It also records a role and the generation of that role assignment.
 
 | Role | Counts toward the quorum? | Meaning |
 | --- | --- | --- |
@@ -70,7 +70,7 @@ Each `RaftPartitionRange` can include a `Replicas` list. Each replica records an
 | `Learner` | No | A replica in catch-up. It receives appends. It cannot vote or lead yet. |
 | `Removing` | No | A replica in removal. It exists until the final committed drop. |
 
-An empty `Replicas` list means legacy full replication. Every voter in the committed roster hosts the range.
+An empty `Replicas` list means legacy full replication. All voters in the committed roster host the range.
 
 ```mermaid
 stateDiagram-v2
@@ -81,17 +81,17 @@ stateDiagram-v2
     Removing --> [*]: Final committed drop
 ```
 
-A new replica starts as a `Learner` and catches up from the log of the leader. If compaction already removed part of that log, the learner can catch up only from a snapshot of the whole partition state. Register an [`IRaftPartitionStateTransfer`](../operations/snapshot-installation.md#implement-the-partition-state-transfer) on every node for this case. Without it, Kommander falls back to `IRaftStateMachineTransfer` for the whole range. If neither hook is registered, the learner stays behind, and `GetSnapshotStatuses` on the leader reports `Unproducible = true` for it.
+A new replica starts as a `Learner` and catches up from the log of the leader. If compaction already removed part of that log, the learner can catch up only from a snapshot of the partition state. Register an [`IRaftPartitionStateTransfer`](../operations/snapshot-installation.md#implement-the-partition-state-transfer) on all nodes for this case. If it isn't registered, Kommander uses `IRaftStateMachineTransfer` as the fallback, with a boundless range plan. If neither hook is registered, the learner can't catch up. On the leader, `GetSnapshotStatuses` shows `Unproducible = true` for that learner.
 
-When a replication factor applies to an existing range with an empty list, `EnablePlacementRebalancer = true` converts it safely. The first committed change records every current roster voter as the explicit replica set, so quorum and data ownership do not change during conversion. Later passes trim or expand that set toward the target RF.
+When a replication factor applies to an existing range with an empty list, `EnablePlacementRebalancer = true` converts it safely. The first committed change records the current roster voters as the explicit replica set. This means that quorum and data ownership do not change during conversion. Later passes trim or expand that set toward the target RF.
 
-With the rebalancer disabled, the range stays fully replicated and every voter that joins adds another copy. Use `GetPartitionsAwaitingPlacement()` to list active ranges in this state. The system-partition leader also exposes the count as `raft.placement.ranges_awaiting_initial` and logs one warning per leadership term while ranges are waiting.
+With the rebalancer disabled, the range is fully replicated, and a voter that joins adds another copy. Use `GetPartitionsAwaitingPlacement()` to list active ranges in this state. The system-partition leader also exposes the count as `raft.placement.ranges_awaiting_initial` and logs one warning per leadership term while ranges are waiting.
 
 ## Routing With Placement
 
-Any node can still read the committed partition map. It can still route a key to a partition id. With placement enabled, that node can host no copy of the selected partition.
+With placement enabled, any node can read the committed partition map and route a key to a partition id. However, that node might not host a copy of the selected partition.
 
-Use these APIs when you build a routing cache:
+Use these APIs when you build a routing cache.
 
 ```csharp
 IReadOnlyList<RaftPartitionRange> map = raft.GetPartitionMap();
@@ -102,7 +102,7 @@ long generation = raft.GetPartitionGeneration(partitionId);
 
 `GetPartitionReplicas(partitionId)` returns the committed replica set of the partition. An empty list means that all the roster voters are replicas.
 
-Refresh the routing caches in these conditions:
+Refresh the routing caches in these conditions.
 
 - `OnPartitionMapChanged` fires.
 - A write returns `RaftOperationStatus.PartitionMoved`.
@@ -112,7 +112,7 @@ In a gRPC deployment or a REST deployment, route the client writes directly to a
 
 ## Change The RF Of One Partition
 
-You can set an override for one partition:
+You can set an override for one partition.
 
 ```csharp
 RaftPartitionLifecycleResult result =
@@ -127,15 +127,15 @@ Only the leader of partition `0` can make this call. On any other node it throws
 
 Use `replicationFactor: 0` to clear the override. The partition then inherits `RaftConfiguration.ReplicationFactor`.
 
-A change of the target RF does not move the replicas immediately. The placement controller moves toward the new target on the later passes. This needs `EnablePlacementRebalancer` enabled. The override does not increment the partition generation, because the routing did not change yet. The generation changes when a committed placement change modifies the replica set.
+A change of the target RF does not move the replicas immediately. The placement controller moves toward the new target on the later passes. This needs `EnablePlacementRebalancer` enabled. The override does not increment the partition generation. The routing doesn't change yet. The generation changes when a committed placement change modifies the replica set.
 
-Kommander commits the target first. The placement changes then use the same learner, voter, and removing roles as an ordinary repair.
+Kommander commits the target first. The placement changes then use the same replica roles as an ordinary repair.
 
 ## Placement Rebalancer
 
-The placement rebalancer runs on the current system-partition leader.
+The placement rebalancer is active on the current system-partition leader.
 
-With the rebalancer enabled, it does these tasks:
+With the rebalancer enabled, it does four tasks.
 
 - It repairs an under-replicated range after a node removal or a node failure.
 - It reduces an over-replicated range after an RF decrease or a merge.
@@ -146,17 +146,17 @@ The rebalancer is conservative by design. One range has a maximum of one replica
 
 The placement passes run on their own `PlacementPassInterval` cadence. That cadence is independent of the leader balancer. Tune the interval when the convergence checks must run more often or less often.
 
-A transition in flight continues even with `EnablePlacementRebalancer = false`. Therefore, an interrupted add, promote, or remove sequence can converge after a restart or a change of the leader on partition `0`.
+A transition in flight continues even with `EnablePlacementRebalancer = false`. Therefore, an interrupted replica transition can converge after a restart or a change of the leader on partition `0`.
 
 ## Splits, Merges, And Membership
 
-Replica placement composes with elastic partitions:
+Replica placement composes with elastic partitions.
 
 - A new partition receives a replica set of the RF size when `ReplicationFactor > 0`.
-- A split child partition inherits the replica set of the parent, because the data is already on those nodes.
+- A split child partition inherits the replica set of the parent. The data is already on those nodes.
 - A merged partition uses the union of both replica sets. The rebalancer can remove the extra replicas later.
 
-Dynamic membership also composes with placement:
+Dynamic membership also composes with placement.
 
 - A new voter that joins becomes a candidate for future replica placement.
 - A member removal makes each range with a replica on that node under-replicated.
@@ -164,9 +164,9 @@ Dynamic membership also composes with placement:
 
 For a partition that you create dynamically, Kommander selects committed voter nodes with the lowest load and prefers voters whose SWIM liveness is `Alive`. This applies when `ReplicationFactor > 0` and the committed voter count is greater than the RF target. If fewer live voters exist than the target RF, Kommander backfills the founding replica set with non-alive voters and logs a warning. That preserves the target replica count while making the healthiest available placement first.
 
-When the committed voter count is less than or equal to the RF target, the new range keeps the empty representation of the replica set. That representation means full replication across every committed voter.
+When the committed voter count is less than or equal to the RF target, the new range has an empty replica set. An empty set means full replication across all committed voters.
 
-Kommander can remove a replica that leads a partition now. It first tries a transfer of the leadership to another voter replica. It then discounts the old leader from the quorum. The transfer is a best effort, because a normal election still recovers after a failed handoff. The transfer prevents an unnecessary loss of availability during a planned removal.
+Kommander can remove a replica that leads a partition now. It first tries a transfer of the leadership to another voter replica. It then discounts the old leader from the quorum. The transfer is a best effort. If the handoff fails, a normal election recovers. The transfer prevents an unnecessary loss of availability during a planned removal.
 
 A planned member removal through `RequestLeaveAsync` uses a drain-first decommission when `EnablePlacementRebalancer = true` and the committed partition map names the leaving node. With the rebalancer off, Kommander removes the member directly, and you must repair its replicas yourself.
 
@@ -188,22 +188,22 @@ Only one member can drain at a time. A drain can exceed `DecommissionDrainTimeou
 
 | Property | Default | Description |
 | --- | ---: | --- |
-| `ReplicationFactor` | `0` | The target number of voter replicas for each user partition. `0` means full replication across every roster voter. |
-| `EnablePlacementRebalancer` | `false` | Enables the continuous repair, trim, and balance moves. The initial placement still uses `ReplicationFactor` with this setting disabled. |
-| `PlacementPassInterval` | `5 s` | The cadence of the placement controller on the system-partition leader. A value of zero or lower disables the timer. Event-driven passes can still run. |
+| `ReplicationFactor` | `0` | The target number of voter replicas for each user partition. `0` means full replication across all roster voters. |
+| `EnablePlacementRebalancer` | `false` | Enables continuous placement moves, for example repairs and balance moves. The initial placement uses `ReplicationFactor` even with this setting disabled. |
+| `PlacementPassInterval` | `5 s` | The cadence of the placement controller on the system-partition leader. A value of zero or lower disables the timer. It doesn't disable event-driven passes. |
 | `MaxReplicaMovesPerPass` | `4` | The maximum number of new placement moves that one controller pass starts. The limit covers the repair priority and the balance priority. |
 | `MaxConcurrentReplicaTransfers` | `1` | The budget of balance-class moves for a range with a transitional learner or a removing replica. |
 | `MaxConcurrentReplicaRepairs` | `3` | The budget of repair-class moves. It covers an under-replicated range, the shed of an evicted node, and a decommission evacuation. |
 | `DecommissionDrainTimeout` | `2 min` | The maximum time of a drain-first leave. After that time, a `Leaving` member returns to the `Voter` role. |
 | `ReplicaCountDeadband` | `1` | The permitted imbalance in the replica count before Kommander emits a balance move. A repair ignores this deadband. |
 | `Zone` | `null` | An optional locality hint for the local node. The planner prefers replicas in distinct zones when the hints exist. |
-| `LearnerPromotionLag` | `10` | The maximum lag of a learner replica that Kommander still treats as caught up. |
-| `LearnerPromotionStableWindow` | `3 s` | The time that a learner replica must stay inside the lag threshold before its promotion. |
+| `LearnerPromotionLag` | `10` | The maximum lag at which Kommander treats a learner replica as caught up. |
+| `LearnerPromotionStableWindow` | `3 s` | The time that a learner replica must stay within the lag threshold before its promotion. |
 | `LearnerPromotionStallWarningAfter` | `30 s` | The diagnostic threshold before a not-promotable learner produces a warning. It does not alter promotion. |
 
 ## Practical Guidance
 
-- Keep `ReplicationFactor = 0` for a small cluster where every node carries every partition.
+- Keep `ReplicationFactor = 0` for a small cluster. In that cluster, all nodes carry all partitions.
 - Use RF 3 as the first scale-out setting for a production-like cluster. It tolerates the failure of one replica.
 - Enable `EnablePlacementRebalancer` when nodes can join or leave, or when the replica counts are uneven.
 - Route your gRPC clients and REST clients with `GetPartitionReplicas`. Do not depend on the forward path of a node that is not a replica.

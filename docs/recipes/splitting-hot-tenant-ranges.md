@@ -2,29 +2,24 @@
 
 Use partition splits when one key range becomes much hotter than the rest of the cluster, and the hot keys spread across that range.
 
-A split divides a hash range. A tenant that routes by one key hashes to one point in the range, so a split can separate that tenant from its neighbors but cannot spread its own load. To spread one hot tenant, route its work by finer keys first, such as `tenant-42/order-1` with `GetPrefixPartitionKey`.
+A split divides a hash range. A tenant that routes by one key hashes to one point in the range. This means that a split can separate that tenant from its neighbors, but it can't spread the load of that tenant. To spread one hot tenant, route its work by finer keys first, such as `tenant-42/order-1` with `GetPrefixPartitionKey`.
 
 ## Problem
 
 A partitioned system usually scales well until one partition becomes disproportionately busy.
 
-Typical signs:
+Typical signs are a partition leader with much higher latency and a queue depth that grows mainly on one partition. Repeated backpressure from one key range, while other partitions are idle, is another sign.
 
-- a group of tenants on one partition receives far more traffic than the others
-- one partition leader has much higher latency
-- queue depth grows mainly on one partition
-- one key range causes repeated backpressure while other partitions stay idle.
-
-More nodes do not help while the hot range still routes to one partition.
+More nodes do not help while the hot range routes to one partition.
 
 ## When This Is a Good Fit
 
-Use this pattern when:
+Use this pattern when all of these conditions are true.
 
-- workload is skewed, not uniform
-- the hot data can be divided into smaller key ranges
-- your application already routes by stable keys
-- callers can refresh routing when the partition map changes.
+- The workload is skewed.
+- The hot data can be divided into smaller key ranges.
+- Your application already routes by stable keys.
+- Callers can refresh routing when the partition map changes.
 
 ## Kommander Pattern
 
@@ -68,14 +63,14 @@ flowchart LR
 
 ## Applying State
 
-Once the split finishes, your application should:
+Once the split finishes, your application has four tasks.
 
-1. refresh the partition map
-2. update any cached routing decisions
-3. route again any write that fails with `PartitionMoved`
-4. move or rebuild local state for the new partition if needed.
+1. Refresh the partition map.
+2. Update any cached routing decisions.
+3. Route again any write that returns `PartitionMoved`.
+4. Move or rebuild local state for the new partition if needed.
 
-Kommander returns `PartitionMoved` only for a write with a non-zero `expectedGeneration`. Without that fence, a write with an out-of-date route still commits to the old partition, even if its key now belongs to the new one. Fence each write with the generation that you routed by:
+Kommander returns `PartitionMoved` only for a write with a non-zero `expectedGeneration`. If a write isn't fenced and its route is out of date, it commits to the old partition, even if its key now belongs to the new one. Fence each write with the generation that you routed by.
 
 ```csharp
 long generation = raft.GetPartitionGeneration(partitionId);
@@ -114,11 +109,11 @@ raft.OnPartitionMapChanged += ranges =>
 };
 ```
 
-If your state machine keeps partition-local data, implement `IRaftStateMachineTransfer` and register it with `raft.RegisterStateMachineTransfer` on every node, so the new partition receives the right application state. Without one, your code must move the data with `ReplicateLogs`. See [State Transfer During A Split](../guides/elastic-partitions.md#state-transfer-during-a-split).
+If your state machine stores partition-local data, implement `IRaftStateMachineTransfer` and register it with `raft.RegisterStateMachineTransfer` on all nodes. Then the new partition receives the right application state. If you don't register a transfer, your code must move the data with `ReplicateLogs`. See [State Transfer During A Split](../guides/elastic-partitions.md#state-transfer-during-a-split).
 
 ## What Your Application Owns
 
-Kommander changes the replicated partition map. Your application still owns:
+Kommander changes the replicated partition map. Your application owns the rest.
 
 - the decision that a partition is hot enough to split
 - the routing cache refresh
@@ -129,5 +124,5 @@ Kommander changes the replicated partition map. Your application still owns:
 
 - Split only user partitions with ids greater than `0`.
 - The caller must lead the source partition and the system partition (`0`). The split commits through partition `0`. A node that does not lead the source gets a `RaftException`. A node that does not lead partition `0` gets a result with `Success` false and `NodeIsNotLeader`. See [Leadership Transfer](../operations/leadership-control.md#leadership-transfer).
-- Treat `PartitionMoved` as a normal reroute signal, not an exceptional failure.
+- Treat `PartitionMoved` as a normal reroute signal.
 - Watch metrics after the split to verify load actually spreads across partitions.

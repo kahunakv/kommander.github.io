@@ -2,21 +2,21 @@
 
 Use Kommander to make job state transitions explicit before workers perform side effects.
 
-In this recipe, Kommander records the job lifecycle, so every node agrees that a job moved from pending to started, completed, or failed. Your workers run the jobs.
+In this recipe, Kommander records the job lifecycle. This means that the nodes agree on the state of each job, for example that it moved from pending to started. Your workers run the jobs.
 
 ## Problem
 
-Distributed workers can crash at awkward times:
+Distributed workers can crash at awkward times.
 
-- after claiming a job but before persisting ownership
-- after calling an external API but before marking the job complete
-- after timing out while another node takes over.
+- After claiming a job but before persisting ownership.
+- After calling an external API but before marking the job complete.
+- After timing out while another node takes over.
 
-Without a replicated decision log, nodes may disagree about whether a job is pending, running, completed, or failed.
+If there is no replicated decision log, nodes may disagree about the state of a job.
 
 ## When This Is a Good Fit
 
-Use this pattern when work can be retried, but duplicate side effects would be harmful. Examples include sending notifications, charging a customer, indexing a document, or importing a batch of data.
+Use this pattern when work can be retried, but duplicate side effects would be harmful. Examples are charging a customer and sending a notification.
 
 The key idea is to separate "record the intent" from "do the side effect". First commit that the job started. Then perform the external work with an idempotency key. Finally commit whether the job completed or failed.
 
@@ -47,9 +47,9 @@ sequenceDiagram
 
 Replicate job state transitions as commands. Workers consult the committed state before doing work.
 
-That check alone cannot stop two workers from both claiming a job. Both can read `pending`, and both `JobStarted` commands can commit, so `Success` does not mean this worker won. Let the apply step keep the first claim for each job, and start work only after you read that result.
+That check alone cannot stop two workers from both claiming a job. Both can read `pending`, and both `JobStarted` commands can commit. This means that `Success` does not prove that this worker won. Let the apply step keep the first claim for each job, and start work only after you read that result.
 
-An idempotency key is a stable identifier that lets an external system recognize a repeated request. For example, `charge/order-123/payment-1` tells a payment provider that retries are the same logical charge, not new charges.
+An idempotency key is a stable identifier that lets an external system recognize a repeated request. For example, `charge/order-123/payment-1` tells a payment provider that each retry is the same logical charge.
 
 ```csharp
 record JobStarted(string JobId, string WorkerId, DateTimeOffset StartedAt);
@@ -82,11 +82,11 @@ if (jobState.OwnerOf(jobId) != workerId)
 await RunJobWithIdempotencyKey(jobId, cancellationToken);
 ```
 
-`GetPrefixPartitionKey` hashes the whole key, so jobs spread across partitions. `GetPartitionKey` would hash only `jobs`, which sends every job to one partition.
+`GetPrefixPartitionKey` hashes `jobs/{jobId}`, including the job ID. This means that jobs spread across partitions. `GetPartitionKey` would hash only `jobs` and send all jobs to one partition.
 
 ## Applying State
 
-Each committed job event updates your local job projection. That projection is what workers check before deciding whether to start, retry, or skip a job.
+Each committed job event updates your local job projection. Workers check that projection before they start or retry a job.
 
 ```csharp
 raft.OnReplicationReceived += (partitionId, log) =>
@@ -111,11 +111,15 @@ raft.OnReplicationReceived += (partitionId, log) =>
 
 ## What Your Application Owns
 
-Kommander orders the job transitions. Your application owns the job queue, timeout policy, retry limits, dead-letter handling, idempotency keys, and the actual side effects.
+Kommander orders the job transitions. Your application owns the rest.
+
+- The job queue and the dead-letter handling.
+- The timeout policy and the retry limits.
+- The idempotency keys and the side effects.
 
 ## Notes
 
-- External side effects still need idempotency keys.
+- External side effects need idempotency keys.
 - Commit the intent before performing the side effect.
 - Commit the result after the side effect completes.
-- On recovery, inspect the committed job state and decide whether timed-out work should be retried. An indeterminate write can leave a job marked started with no worker.
+- On recovery, inspect the committed job state and decide whether timed-out work should be retried. An indeterminate write can leave a job in the started state, and no worker then processes it.

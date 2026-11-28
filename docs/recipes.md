@@ -1,23 +1,23 @@
 # Recipes
 
-Kommander gives applications a replicated log, partition leadership, and callbacks for applying committed entries. These recipes show practical ways to use those building blocks in real systems.
+Kommander gives applications a replicated log with a leader for each partition. Callbacks deliver the committed entries to your code. These recipes show practical ways to use those building blocks in real systems.
 
-Kommander is not a finished database or workflow engine. In each pattern, your service owns the domain model, persistence format, API, authorization, and side effects. Kommander owns the ordered, replicated decision stream.
+Kommander is not a finished database or workflow engine. In each pattern, your service owns the domain model and the side effects. Kommander owns the ordered stream of replicated decisions.
 
 ## How to Read These Recipes
 
-A command is an application-level decision you want the cluster to remember, such as "this job started", "this configuration value changed", or "this resource now belongs to node-a". Kommander replicates that command to the partition's Raft group. Once the command is committed, every replica that hosts that partition receives it through callbacks and can update its own local view.
+A command is an application-level decision you want the cluster to remember, such as "this job started" or "this resource now belongs to node-a". Kommander replicates that command to the partition's Raft group. Once the command is committed, the replicas of that partition receive it through callbacks and can update their local views.
 
-Most recipes have the same parts:
+Most recipes have the same four parts.
 
 - The problem: why this is hard in a distributed service.
 - The pattern: where Kommander fits.
 - Applying state: what your callbacks should do after a command commits.
 - Notes: practical details that prevent common mistakes.
 
-Keep callbacks quick and deterministic. Use them to update local state, indexes, projections, or durable application storage. Avoid slow network calls, payment requests, emails, or other external side effects inside the callback. Record the decision first, then let your application workers perform side effects with idempotency keys.
+Keep callbacks quick and deterministic. Use them to update local state, for example an index or a projection. Avoid external side effects in the callback, such as a payment request or an email. Record the decision in the log. After that, your application workers can perform the side effects with idempotency keys.
 
-Make durable updates idempotent too, because a restart redelivers entries that your store may already hold. Returning `false` from a callback only raises `OnReplicationError`. The node still moves on to the next entry, so a failed apply is not retried for you.
+Make durable updates idempotent too. A restart redelivers entries that your store may already contain. Note that a `false` return value from a callback only raises `OnReplicationError`. The node moves on to the next entry, and Kommander doesn't retry the failed apply.
 
 ## Recipes
 
@@ -32,10 +32,10 @@ Make durable updates idempotent too, because a restart redelivers entries that y
 
 ## Common Shape
 
-Most Kommander-backed recipes follow the same flow:
+Most Kommander-backed recipes follow the same five-step flow.
 
-1. Route an application key to a partition. `GetPrefixPartitionKey` hashes the whole key. `GetPartitionKey` hashes only the text before the last `/`, so all keys that share that prefix go to one partition.
-2. Check whether the local node believes it leads that partition. The quorum still decides whether a write commits.
+1. Route an application key to a partition. `GetPrefixPartitionKey` hashes the whole key. `GetPartitionKey` hashes only the text before the last `/`. This means that keys with the same prefix go to one partition.
+2. Check whether the local node believes it leads that partition. However, the quorum decides whether a write commits.
 3. Replicate an application command with `ReplicateLogs`.
 4. Apply the committed command in `OnReplicationReceived`.
 5. After a restart, apply the committed entries that `OnLogRestored` redelivers.
@@ -53,7 +53,7 @@ flowchart LR
     Restore --> State
 ```
 
-Most services use one handler for both callbacks. Subscribe it before `JoinCluster`:
+Most services use one handler for both callbacks. Subscribe it before `JoinCluster`.
 
 ```csharp
 Task<bool> Apply(int partitionId, RaftLog log)
@@ -69,6 +69,6 @@ raft.OnReplicationReceived += Apply;
 raft.OnLogRestored += Apply;
 ```
 
-A restart redelivers only the entries after the last committed checkpoint. A checkpoint carries no application data, so a state held only in memory cannot come back from the log once you checkpoint. Keep that state in durable storage. See [Checkpointing And Recovery](guides/checkpointing-and-recovery.md).
+A restart redelivers only the entries after the last committed checkpoint. A checkpoint contains no application data. This means that state kept only in memory can't come back from the log after you checkpoint. Keep that state in durable storage. See [Checkpointing And Recovery](guides/checkpointing-and-recovery.md).
 
 Partition `0` is reserved for Kommander system configuration. Recipes and application code should use partitions `1` and above.

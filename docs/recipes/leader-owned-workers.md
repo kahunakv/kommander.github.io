@@ -2,32 +2,27 @@
 
 Use Kommander when a shard of work should have one active coordinator at a time, and another node should take over after a failure.
 
-Kommander guarantees that only one coordinator can commit decisions. It cannot guarantee that only one coordinator is running. A former leader that a network failure cut off believes that it still leads until it hears otherwise, so it can keep acting locally for a short time. It cannot commit, so fence its work as this recipe shows.
+Kommander guarantees that only one coordinator can commit decisions. It cannot guarantee that only one coordinator is running. A network failure can cut off a former leader, and that node believes that it is the leader until it hears otherwise. This means that it can act locally for a short time. It can't commit. Fence its work as this recipe shows.
 
-In this recipe, a "coordinator" is a loop that decides what should happen next. It might assign queue work, start a polling cycle, or schedule the next batch. The current Raft leader runs the coordinator, and another node takes over when leadership changes.
+In this recipe, a "coordinator" is a loop that decides what should happen next. It might assign queue work or schedule the next batch. The coordinator is active on the current Raft leader, and another node takes over when leadership changes.
 
 ## Problem
 
-Many systems need background workers that should not run everywhere at once:
+Many systems need background workers that should not run on all nodes at once. Examples are polling an external API for one customer and scheduling jobs for a tenant.
 
-- polling an external API for one customer
-- assigning queue partitions
-- scheduling jobs for a tenant
-- refreshing derived data for a resource group.
-
-Running the worker on every node can duplicate work. Running it on one fixed node creates a single point of failure.
+Running the worker on all nodes can duplicate work. Running it on one fixed node creates a single point of failure.
 
 ## When This Is a Good Fit
 
-Use this pattern when work can be divided into stable shards, such as a tenant, account, queue, region, or resource group. Each shard maps to one Kommander partition, and the leader for that partition is the node that coordinates that shard.
+Use this pattern when work can be divided into stable shards, such as a tenant or a queue. Each shard maps to one Kommander partition, and the leader for that partition is the node that coordinates that shard.
 
 This is especially useful when duplicate coordination would be expensive or confusing, but temporary failover is acceptable. For example, if node-a crashes, node-b can become leader and continue after reading the committed decisions.
 
 ## Kommander Pattern
 
-Map each work shard to a Kommander partition. Only the leader for that partition runs the coordinator loop.
+Map each work shard to a Kommander partition. The coordinator loop is active only on the leader for that partition.
 
-The loop usually looks like this:
+The loop usually has five steps.
 
 1. Pick the shard you want to coordinate.
 2. Find the partition for that shard.
@@ -53,7 +48,7 @@ RaftReplicationResult result = await raft.ReplicateLogs(
 );
 ```
 
-Start and stop the loop from the leadership events, so that only the current leader runs it. Keep these handlers quick, because they run on the partition's executor:
+Start and stop the loop from the leadership events. This means that the loop is active only on the current leader. The handlers execute on the partition's executor. Keep them quick.
 
 ```csharp
 raft.OnLeaderChanged += (partitionId, leader) =>
@@ -73,9 +68,9 @@ raft.OnLeadershipLost += (partitionId, term) =>
 
 ## Applying State
 
-Use `OnReplicationReceived` to record that a worker decision was committed. The callback should update your local state machine, not perform unbounded external side effects inline.
+Use `OnReplicationReceived` to record that a worker decision was committed. The callback should update your local state machine. Unbounded external side effects don't belong in the callback.
 
-For example, a callback can mark that tenant `tenant-42` is ready for a polling cycle. The callback runs on every replica of the partition, so every replica marks the tenant as ready. Run the worker that notices this state only on the leader, or you recreate the duplicate work that this recipe prevents. The worker then calls the external API with an idempotency key.
+For example, a callback can mark that tenant `tenant-42` is ready for a polling cycle. The callback executes on all replicas of the partition. This means that all replicas mark the tenant as ready. Run the worker that notices this state only on the leader. Otherwise, you recreate the duplicate work that this recipe prevents. The worker then calls the external API with an idempotency key.
 
 ```csharp
 raft.OnReplicationReceived += (partitionId, log) =>
@@ -109,11 +104,15 @@ sequenceDiagram
 
 ## What Your Application Owns
 
-Kommander decides which commands are committed and in what order. Your application still owns the worker implementation, retry policy, side-effect idempotency, rate limits, and any business rules about what work should happen next.
+Kommander decides which commands are committed and in what order. Your application owns the rest.
+
+- The worker implementation and the retry policy.
+- The idempotency of side effects and the rate limits.
+- The business rules about what work happens next.
 
 ## Notes
 
-- Recheck leadership before each coordination cycle. `AmILeader` reports local belief. Before an action that a stale leader must not take, call `ConfirmLeadershipAsync`, which checks with a quorum.
+- Recheck leadership before each coordination cycle. `AmILeader` returns local belief. Before an action that a stale leader must not take, call `ConfirmLeadershipAsync`, which checks with a quorum.
 - A confirmation cannot stop a worker that pauses right after it. If an external system must reject a stale worker, send the term with each request and let that system refuse an older term.
 - Make side effects idempotent because a leader can fail after committing a decision but before completing external work.
 - Keep work partition keys stable so leadership maps predictably.

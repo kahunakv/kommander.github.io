@@ -1,12 +1,12 @@
 # Internals
 
-This section explains the runtime below the public API. Read it before you operate, debug, or contribute to Kommander.
+This section explains the runtime below the public API. Read it before you operate or debug a cluster, or before you contribute to Kommander.
 
-Kommander is organized around one core rule:
+Kommander is organized around one core rule.
 
 > A partition's mutable Raft state has one owner at a time.
 
-That rule is why the current implementation uses explicit partition executors, fair WAL schedulers, and a system coordinator instead of letting many threads update Raft state directly.
+The current implementation follows this rule with explicit components, such as partition executors and fair WAL schedulers. Other threads don't update Raft state directly.
 
 ## Where To Go Next
 
@@ -17,12 +17,12 @@ That rule is why the current implementation uses explicit partition executors, f
 | [Backpressure And Admission Control](internals/backpressure-and-admission-control.md) | What happens under overload and what your callers see. |
 | [WAL Internals](internals/wal.md) | How a node recovers after a restart, and the write paths for leaders and followers. |
 | [Leader Election Internals](internals/leader-election.md) | Why a node did or did not become leader. |
-| [Leadership Control](operations/leadership-control.md) | How to wait for a leader, confirm leadership, and move it in a test. |
+| [Leadership Control](operations/leadership-control.md) | How to wait for a leader or confirm leadership, and how to move it in a test. |
 | [Log Backfill And Catch-Up](guides/log-backfill-and-catch-up.md) | How a follower that fell behind is repaired. |
 | [Transport Batching](operations/transport-batching.md) | How Raft messages share a transport request, and the limits on a batch. |
 | [Partitions And Splitting](internals/partitions-and-splitting.md) | How a key maps to a partition, and what a split does. |
 | [Compaction Internals](internals/compaction.md) | Why the WAL is growing, and what compaction can remove. |
-| [Metrics And Diagnostics](internals/metrics-and-diagnostics.md) | What the runtime reports. |
+| [Metrics And Diagnostics](internals/metrics-and-diagnostics.md) | The metrics and logs of the runtime. |
 | [Testing](operations/testing.md) and [Deterministic Testing](operations/deterministic-testing.md) | How to run the test suite and replay a failing simulation. |
 
 ## Main Components
@@ -31,19 +31,19 @@ The component table is in [Main Components](architecture/overview.md#main-compon
 
 ## Request Flow
 
-A typical application write follows this path:
+A typical application write takes nine steps.
 
 1. The caller invokes `IRaft.ReplicateLogs`.
 2. `RaftManager` finds the target `RaftPartition`.
 3. `RaftPartition` checks that the local node is the partition leader.
 4. The partition posts a client operation to `RaftPartitionExecutor`.
 5. `RaftPartitionStateMachine` creates a proposal and asks `RaftWriteAhead` to queue the write on `FairWalScheduler`.
-6. By default (`FanOutBeforeLocalWrite = true`), the leader sends append-log messages to followers as soon as the write is queued, so the local write and the fan-out overlap.
+6. By default (`FanOutBeforeLocalWrite = true`), the leader sends append-log messages to followers as soon as the write is queued. This means that the local write and the fan-out overlap.
 7. `FairWalScheduler` writes to the configured `IWAL` adapter, and the completion is posted back to the same partition executor.
 8. The proposal reaches quorum only when the leader's own write is done and enough followers have acknowledged. It is then committed or left for manual commit, depending on `autoCommit`.
 9. Committed entries reach the application through `OnReplicationReceived`.
 
-With `FanOutBeforeLocalWrite = false`, step 6 runs after step 7. Promotion barriers and checkpoints always use that serial order. See [Leader Write Path](internals/wal.md#leader-write-path).
+With `FanOutBeforeLocalWrite = false`, step 6 comes after step 7. Promotion barriers and checkpoints always use that serial order. See [Leader Write Path](internals/wal.md#leader-write-path).
 
 ```mermaid
 sequenceDiagram
@@ -78,7 +78,7 @@ sequenceDiagram
     S-)A: committed entries
 ```
 
-The important point: network messages, timers, storage completions, and client calls all become partition operations. They do not mutate the partition state from random threads.
+Each input to a partition becomes a partition operation, for example a network message or a storage completion. Inputs do not mutate the partition state from random threads.
 
 <ArchDiagram
   group="One partition"
@@ -93,6 +93,6 @@ The important point: network messages, timers, storage completions, and client c
     {label: 'RaftWriteAhead', sub: '(fair read and WAL schedulers, then IWAL)', icon: 'database'},
     {label: 'RaftTransportDispatcher', sub: '(outbound protocol messages)', icon: 'server'},
   ]}
-  title="Client calls, transport messages, timer ticks, and WAL completions all enter the single partition executor, which alone mutates partition state and hands storage work to RaftWriteAhead and outbound messages to RaftTransportDispatcher."
+  title="Four kinds of input enter the single partition executor: client calls, transport messages, timer ticks, and WAL completions. Only the executor mutates partition state. It hands storage work to RaftWriteAhead and outbound messages to RaftTransportDispatcher."
 />
 

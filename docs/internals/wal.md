@@ -2,9 +2,9 @@
 
 The write-ahead log, or WAL, is how Kommander remembers Raft log entries across restarts. After a restart, a node reads its WAL to rebuild the Raft state of each partition.
 
-What survives depends on the adapter and its sync setting. `RocksDbWAL` and `SqliteWAL` sync writes to disk by default (`syncWrites: true`), and with `syncWrites: false` a crash can lose acknowledged writes. `InMemoryWAL` does no fsync and keeps nothing across a process restart. Durability statements on this page assume a durable adapter with `syncWrites: true`.
+What survives depends on the adapter and its sync setting. `RocksDbWAL` and `SqliteWAL` sync writes to disk by default (`syncWrites: true`), and with `syncWrites: false` a crash can lose acknowledged writes. `InMemoryWAL` does no fsync, and its data is lost when the process restarts. Durability statements on this page assume a durable adapter with `syncWrites: true`.
 
-Read this page when you debug a restore, investigate WAL latency, or write or review a WAL adapter. It explains the log entry types, the recovery steps, and the write paths for leaders and followers. You do not call these parts directly. Your application sees only the results, through `OnLogRestored` and `OnReplicationReceived`.
+Read this page when you debug a restore or investigate WAL latency. Read it also when you write or review a WAL adapter. It explains the log entry types and the recovery steps. It also explains the write paths for leaders and followers. You do not call these parts directly. Your application sees only the results, through `OnLogRestored` and `OnReplicationReceived`.
 
 To tune durability and latency, read [WAL Commit Durability](../operations/wal-commit-durability.md) and [WAL Diagnostics](../operations/wal-diagnostics.md). To choose a WAL adapter, read [Adapters](../reference/adapters.md).
 
@@ -12,7 +12,7 @@ To tune durability and latency, read [WAL Commit Durability](../operations/wal-c
 
 ## Log Types
 
-Kommander stores Raft entries with explicit lifecycle types:
+Kommander stores Raft entries with six explicit lifecycle types.
 
 | Type | Meaning |
 | --- | --- |
@@ -29,17 +29,17 @@ The application normally sees committed entries through `OnReplicationReceived` 
 
 When a partition executor starts, it calls WAL recovery before normal operations are accepted.
 
-Recovery:
+Recovery has nine steps.
 
-1. reads logs for the partition through `FairReadScheduler`
-2. reconstructs the contiguous present-log frontier and committed frontier
-3. moves the replay start to the `ApplicationDurabilityProvider` floor when configured
-4. advances local propose and commit indexes
-5. checks for [lost acknowledged entries](#lost-acknowledged-entries), and quarantines the partition by default if it finds any
-6. ignores proposed and rolled-back entries for application restore
-7. invokes `OnLogRestored` for committed application logs
-8. invokes system restore callbacks for committed system logs
-9. marks restore complete for the partition.
+1. It reads logs for the partition through `FairReadScheduler`.
+2. It reconstructs the contiguous present-log frontier and the committed frontier.
+3. It moves the replay start to the `ApplicationDurabilityProvider` floor when the provider is configured.
+4. It advances the local propose and commit indexes.
+5. It checks for [lost acknowledged entries](#lost-acknowledged-entries). By default, it quarantines the partition if it finds any.
+6. It ignores proposed and rolled-back entries for application restore.
+7. It invokes `OnLogRestored` for committed application logs.
+8. It invokes system restore callbacks for committed system logs.
+9. It marks restore complete for the partition.
 
 ```mermaid
 sequenceDiagram
@@ -66,47 +66,47 @@ sequenceDiagram
     W-->>E: restore complete
 ```
 
-Restore derives the commit index from the logs it read: the highest committed id with no gap below it, plus one. Entries above the first gap are not treated as committed, and the leader re-supplies them after the restart. A durable checkpoint acts as a floor, so a fully compacted partition does not restart from zero. The propose index comes from the highest id read, so a later proposal never reuses the id of a durable proposed entry.
+Restore derives the commit index from the logs that it read. The index is one more than the highest committed id below which no id is missing. Entries above the first gap are not treated as committed, and the leader re-supplies them after the restart. A durable checkpoint acts as a floor. This means that a fully compacted partition does not restart from zero. The propose index comes from the highest id read. A later proposal therefore can't reuse the id of a durable proposed entry.
 
 ## Leader Write Path
 
-By default (`FanOutBeforeLocalWrite = true`), a leader proposal runs like this:
+By default (`FanOutBeforeLocalWrite = true`), a leader proposal has five steps.
 
-1. the state machine assigns log ids and the current term
-2. `RaftWriteAhead` queues a leader propose write
-3. the state machine creates a proposal quorum tracker and sends append-log messages to followers, without waiting for the local write
-4. `FairWalScheduler` writes the proposed entries
-5. completion returns to the partition executor.
+1. The state machine assigns log ids and the current term.
+2. `RaftWriteAhead` queues a leader propose write.
+3. The state machine creates a proposal quorum tracker and sends append-log messages to followers. It doesn't wait for the local write.
+4. `FairWalScheduler` writes the proposed entries.
+5. The completion returns to the partition executor.
 
 The proposal reaches quorum only when the leader's own write is done and enough followers have acknowledged. Followers alone are not enough.
 
-Promotion barriers and checkpoints always keep the serial order: the local write completes first, and only then do followers hear about the entry. The same applies to a leader with no voter peer. `FanOutBeforeLocalWrite = false` uses the serial order for every proposal.
+Promotion barriers and checkpoints always keep the serial order: the local write completes first, and only then do followers hear about the entry. The same applies to a leader that is the only voter. `FanOutBeforeLocalWrite = false` uses the serial order for all proposals.
 
-The overlap changes one result. If the local write fails after the fan-out, followers may already hold the entry and a later leader can commit it. The caller gets `ProposalOutcomeUnknown` instead of a storage error, so do not assume the write was lost.
+If the local write fails after the fan-out, the overlap changes the result. Followers might already have the entry, and a later leader can commit it. The call returns `ProposalOutcomeUnknown` in place of a storage error. Do not assume that the write was lost.
 
 For auto-commit proposals, the leader commits after quorum completion. For manual proposals, the caller uses the proposal ticket with `CommitLogs` or `RollbackLogs`.
 
-`ReplicateEntries` uses the same proposal machinery, but it can build a heterogeneous list of `RaftLog` records where each entry carries its own application log type. An auto-commit-only batch becomes one proposal. A batch with a trailing manual group commits the auto prefix first, then proposes the manual suffix as a separate pending proposal.
+`ReplicateEntries` uses the same proposal machinery, but it can build a heterogeneous list of `RaftLog` records where each entry has a separate application log type. An auto-commit-only batch becomes one proposal. A batch with a trailing manual group commits the auto prefix first. Then it proposes the manual suffix as a separate pending proposal.
 
 ## Cross-Partition Group Commit
 
-`FairWalScheduler` can batch writes from multiple ready partitions into one `IWAL.Write` call. [Scheduler Internals](scheduler.md#fair-wal-scheduler) explains the batch limits, the per-partition ordering, and how RocksDB and SQLite turn that call into storage writes.
+`FairWalScheduler` can batch writes from multiple ready partitions into one `IWAL.Write` call. [Scheduler Internals](scheduler.md#fair-wal-scheduler) explains the batch limits and the per-partition ordering. It also explains how RocksDB and SQLite turn that call into storage writes.
 
-If one SQLite shard write fails, the scheduler reports the group status as errored to all operations in that group. Retries are safe because WAL writes are idempotent.
+If one SQLite shard write fails, all operations in that group get the errored group status. Retries are safe because WAL writes are idempotent.
 
-`WalGroupCommitLingerMs` can make group commits denser. When it is greater than `0`, a write worker may wait briefly after finding the first ready partition so more partitions can join the same storage sync. This is adaptive and bounded by `MaxWalGroupBatchPartitions`.
+`WalGroupCommitLingerMs` can make group commits denser. When it is greater than `0`, a write worker can wait briefly after it finds the first ready partition. More partitions can then join the same storage sync. This is adaptive and bounded by `MaxWalGroupBatchPartitions`.
 
 ## Single-Fsync Auto-Commit Path
 
-With `WalSingleFsyncCommit` enabled, which is the default, Kommander can release an auto-commit proposal when the proposed entry is durable on a quorum. The committed marker is still written, but it can ride a later sync.
+With `WalSingleFsyncCommit` enabled, which is the default, Kommander can release an auto-commit proposal when the proposed entry is durable on a quorum. The committed marker is written too, but it can ride a later sync.
 
 When `WalSingleFsyncCommit` is disabled, an auto-commit write waits for both the proposed entry and the committed marker to sync before the client-visible operation completes.
 
 :::warning Safety option
-`RaftSafetyOptionAudit` classifies `WalSingleFsyncCommit` as a safety option, because it decides when a caller is told a write is safe. "Acknowledged means durable on a quorum" holds only when the proposed write itself is synced. On `InMemoryWAL` or with `syncWrites: false`, an acknowledged write can be lost in a crash, whichever value you set.
+`RaftSafetyOptionAudit` classifies `WalSingleFsyncCommit` as a safety option. The setting decides when a caller is told that a write is safe. "Acknowledged means durable on a quorum" is true only when the proposed write itself is synced. On `InMemoryWAL` or with `syncWrites: false`, an acknowledged write can be lost in a crash, whichever value you set.
 :::
 
-In both modes, a crash can leave acknowledged entries without a committed marker on disk. A restarted node then serves a briefly truncated view of its own committed state until the leader re-supplies the tail. If a read must see every acknowledged write, gate it with `ConfirmLeadershipAsync` on the leader.
+In both modes, a crash can leave acknowledged entries on disk while their committed markers are not durable yet. A restarted node then serves a briefly truncated view of its committed state until the leader re-supplies the tail. If a read must see all acknowledged writes, gate it with `ConfirmLeadershipAsync` on the leader.
 
 The recovery path preserves the durable proposed tail and reconstructs the committed frontier conservatively. A follower that restarted with missing committed markers can be re-supplied by the leader through normal catch-up and backfill.
 
@@ -116,14 +116,14 @@ See [WAL Commit Durability](../operations/wal-commit-durability.md) for operator
 
 ## Contiguous WAL Frontier
 
-Kommander tracks two different high-water marks:
+Kommander tracks two different high-water marks.
 
 | Frontier | Meaning |
 | --- | --- |
 | Raw max log id | Highest log id physically present in the backend. |
-| Contiguous present index | Highest log id durably present with no missing id below it, across any WAL entry type. |
+| Contiguous present index | Highest log id durably present, such that no id below it is missing, across any WAL entry type. |
 
-For example, a log that holds ids 1 to 5 and 7, but not 6:
+For example, a log can contain ids 1 to 5 and 7, but not 6.
 
 ```mermaid
 flowchart LR
@@ -132,27 +132,27 @@ flowchart LR
     I6 -. "gap" .- I7["7: raw max log id"]
 ```
 
-Raft election freshness uses the contiguous present index and its term, not the raw max id. This matters after reordered appends, crashes, lazy committed markers, or partial catch-up. A node with a single high log entry above a gap must not advertise itself as fresher than a node with a complete prefix.
+Raft election freshness uses the contiguous present index and its term. It doesn't use the raw max id. This matters after reordered appends and after crashes. It also matters with lazy committed markers or a partial catch-up. A node with a single high log entry above a gap must not advertise itself as fresher than a node with a complete prefix.
 
-Leader promotion also checks for WAL holes before publishing leadership. If another voter may have the missing entries, the node refuses a bounded number of times so a complete peer can win. Past that bound, it can truncate the orphaned tail above the hole and serve. See [Promotion-Gate Self-Repair](leader-election.md#promotion-gate-self-repair). A sole voter does not refuse, because no other voter can repair the missing range: Kommander logs the gap as an error and serves, and the entries in the gap are unrecoverable.
+Leader promotion also checks for WAL holes before publishing leadership. If another voter might have the missing entries, the node doesn't complete its promotion, up to a bounded number of times. A complete peer can then win. Past that bound, the node can truncate the orphaned tail above the hole and serve. See [Promotion-Gate Self-Repair](leader-election.md#promotion-gate-self-repair). A sole voter does not refuse the promotion. No other voter can repair the missing range. Kommander logs the gap as an error and serves, and the entries in the gap are unrecoverable.
 
-Committed apply drains never skip over unresolved gaps above the snapshot floor, apart from that sole-voter case. They wait for the WAL write queue or leader backfill to fill the prefix, then deliver entries in order.
+Committed apply drains don't skip over unresolved gaps above the snapshot floor, apart from that sole-voter case. They wait for the WAL write queue or leader backfill to fill the prefix, then deliver entries in order.
 
 ## Lost Acknowledged Entries
 
-A hole is a gap the node can still repair. A lost acknowledged entry is worse: the log is shorter than what this node already told its leader it holds, so the leader may have counted the missing entries toward a commit. A synced file that was truncated or damaged after its fsync causes this. Voting from such a log could elect a candidate that lacks a committed entry.
+A hole is a gap that the node can repair. A lost acknowledged entry is worse. The log is shorter than what this node already told its leader that it has. This means that the leader might have counted the missing entries toward a commit. A synced file that was truncated or damaged after its fsync causes this. Voting from such a log could elect a candidate that lacks a committed entry.
 
-`RocksDbWAL` detects this during restore, using a watermark persisted with its writes and a sync ledger. `SqliteWAL` and `InMemoryWAL` do not record that evidence, so the check is inert for them.
+`RocksDbWAL` detects this during restore, using a watermark persisted with its writes and a sync ledger. `SqliteWAL` and `InMemoryWAL` do not record that evidence. For these adapters, the check can't detect a loss.
 
-`LostAcknowledgedEntriesPolicy` decides what happens next:
+`LostAcknowledgedEntriesPolicy` decides what happens next, with two policies.
 
 | Policy | Behavior |
 | --- | --- |
-| `Quarantine` (default) | The partition neither votes nor campaigns until a leader has repaired its log. It keeps acknowledging what it really holds, so with a replication factor above one the repair is automatic. A single-voter partition stays leaderless, with a Critical log, until you restore the data or switch the policy. |
-| `AcceptAndLog` | Kommander logs the lost range at Critical, accepts the loss, and the partition runs normally. The entries are gone from this node. With a replication factor of one, they are gone for good. |
+| `Quarantine` (default) | The partition neither votes nor campaigns until a leader has repaired its log. It continues to acknowledge the entries that it really has. This means that with a replication factor above one, the repair is automatic. A single-voter partition remains leaderless, with a Critical log, until you restore the data or switch the policy. |
+| `AcceptAndLog` | Kommander logs the lost range at Critical. The loss is accepted, and the partition then operates normally. The entries are gone from this node. With a replication factor of one, they are gone for good. |
 
 :::warning Safety option
-`LostAcknowledgedEntriesPolicy` is a safety option, and the startup audit reports `AcceptAndLog` as a disabled safety fence. Use it only when you accept the loss of those entries.
+`LostAcknowledgedEntriesPolicy` is a safety option, and the startup audit lists `AcceptAndLog` as a disabled safety fence. Use it only when you accept the loss of those entries.
 :::
 
 To observe this state, read `IRaft.GetPartitionStorageHealth` from your readiness probe, and watch `raft.storage.lost_acknowledged_entries_total`.
@@ -161,15 +161,15 @@ To observe this state, read `IRaft.GetPartitionStorageHealth` from your readines
 
 When `ApplicationDurabilityProvider` is configured, `RaftWriteAhead` asks the application for the highest committed index durably applied to the application's own storage.
 
-During restore, replay starts just above that floor. A floor below the last checkpoint widens replay, which redelivers committed entries the application may not have flushed before the crash. On a user partition, a floor above the checkpoint narrows replay, because the entries at or below it are already applied. During compaction, the effective compaction boundary is clamped so Kommander does not remove entries above the application's durable floor.
+During restore, replay starts just above that floor. A floor below the last checkpoint widens replay, which redelivers committed entries that the application might not have flushed before the crash. On a user partition, a floor above the checkpoint narrows replay. The entries at or below the floor are already applied. During compaction, the effective compaction boundary is clamped so Kommander does not remove entries above the application's durable floor.
 
-This floor is independent from `SetMinRetainIndex` and retention holds. The durability provider protects restart replay for the application state machine; retain floors protect WAL history that another local process still needs.
+This floor is independent from `SetMinRetainIndex` and from a retention hold. The durability provider protects restart replay for the application state machine. Retain floors protect WAL history that another local process needs.
 
 :::warning Safety option
-`ApplicationDurabilityProvider` is a safety option, and a wrong value breaks durability:
+`ApplicationDurabilityProvider` is a safety option, and a wrong value breaks durability.
 
 - **Too high loses data.** Never report an index your application has not durably stored. Compaction can remove those entries, and restore does not redeliver them.
-- **Too low is safe.** Entries above the floor are redelivered through `OnLogRestored`, so make your restore handler idempotent.
+- **Too low is safe.** Entries above the floor are redelivered through `OnLogRestored`. Make your restore handler idempotent.
 - **Left unset, the floor is the checkpoint alone.** If your application applies entries asynchronously, a crash can lose entries below the checkpoint that it had not flushed yet. Configure the provider in that case.
 :::
 
@@ -177,39 +177,39 @@ This floor is independent from `SetMinRetainIndex` and retention holds. The dura
 
 `RocksDbWAL` can borrow a `RocksDbSharedResources` bundle supplied by the host application.
 
-The bundle contains:
+The bundle contains two objects.
 
 - one RocksDB block cache
 - one native RocksDB write-buffer manager.
 
-When the bundle is passed to the `RocksDbWAL` constructor, the WAL applies the write-buffer manager to its `DbOptions` and applies the block cache to every RocksDB column family before opening the database. The same bundle can be wired into a host application's own RocksDB database so both databases draw from one memory budget.
+When the bundle is passed to the `RocksDbWAL` constructor, the WAL applies the write-buffer manager to its `DbOptions` and applies the block cache to all RocksDB column families before it opens the database. The host application can also give the same bundle to its RocksDB database. Both databases then draw from one memory budget.
 
-This is memory sharing only. The WAL database path, column families, Raft log format, and recovery behavior stay unchanged.
+This is memory sharing only. The WAL database path and the column families don't change. The Raft log format and the recovery behavior don't change either.
 
-`RocksDbWAL` does not own or dispose the bundle. The host must dispose every database that borrowed the bundle first, then dispose `RocksDbSharedResources`.
+`RocksDbWAL` does not own or dispose the bundle. The host must first dispose all databases that borrowed the bundle. Then it disposes `RocksDbSharedResources`.
 
 See [Shared RocksDB Memory](../operations/shared-rocksdb-memory.md) for the user-facing setup and sizing model.
 
 ## SQLite Shard Batching
 
-`SqliteWAL` stores logs in files named like `raft_shard{shardId}_{revision}.db`. A partition maps to a shard with `partitionId mod shardCount`. The adapter commits one transaction per shard, so a scheduler batch of `P` partitions spanning `S` shards costs `S` transactions and fsyncs.
+`SqliteWAL` stores logs in files named like `raft_shard{shardId}_{revision}.db`. A partition maps to a shard with `partitionId mod shardCount`. The adapter commits one transaction per shard. This means that a scheduler batch of `P` partitions that spans `S` shards costs `S` transactions and fsyncs.
 
-The shard count controls the main SQLite batching tradeoff:
+The shard count controls the main SQLite batching tradeoff.
 
 | Choice | Effect |
 | --- | --- |
-| Lower `shardCount` | More partitions share a shard, so cross-partition scheduler batches collapse into fewer SQLite transactions and fsyncs. |
+| Lower `shardCount` | More partitions share a shard. Cross-partition scheduler batches then collapse into fewer SQLite transactions and fsyncs. |
 | Higher `shardCount` | More shard files can operate independently, which can improve concurrency when many partitions are active at the same time. |
 
 For a new data directory, `new SqliteWAL(path, revision, logger, syncWrites, shardCount)` seeds the shard count. A `shardCount` of `0` uses `Environment.ProcessorCount`. After the directory is initialized, the resolved shard count is persisted in metadata and reused on later opens. Passing a different non-zero value for an existing directory fails fast because it would route existing partitions to different shard files.
 
-`SqliteWAL` keeps common statements prepared per shard for hot paths such as upsert, point lookup, range reads, checkpoint lookup, truncation, and counting. The wire format and database layout are unchanged; this reduces repeated SQL parsing and command allocation under restore, backfill, and compaction-heavy workloads.
+`SqliteWAL` caches prepared statements per shard for its hot paths, for example upsert and point lookup. The wire format and the database layout don't change. The cache reduces repeated SQL parsing and command allocation under restore, backfill, and compaction-heavy workloads.
 
 ## Checkpoint Metadata
 
 WAL backends maintain the latest committed checkpoint per partition as indexed metadata.
 
-That avoids discovering the checkpoint through an unbounded scan of a large partition log during restore, compaction checks, and snapshot-boundary decisions.
+This avoids an unbounded scan of a large partition log to find the checkpoint. Restore needs the checkpoint, and so do compaction checks and snapshot-boundary decisions.
 
 | Backend | Checkpoint metadata |
 | --- | --- |
@@ -221,15 +221,15 @@ That avoids discovering the checkpoint through an unbounded scan of a large part
 
 ## Follower Append Path
 
-Followers receive append-log messages from the leader. The state machine validates leadership and term expectations, then asks `RaftWriteAhead` to propose, commit, or roll back entries as needed.
+Followers receive append-log messages from the leader. The state machine validates the leadership and term expectations. Then it asks `RaftWriteAhead` to propose, commit, or roll back entries as needed.
 
 Committed follower entries are applied to the application callback after the WAL write succeeds.
 
 ## Snapshot Boundary Install
 
-Snapshot install is routed through the partition executor rather than mutating WAL state directly from a transport thread.
+Snapshot install is routed through the partition executor. A transport thread doesn't mutate WAL state directly.
 
-After the application import hook succeeds, `RaftWriteAhead.InstallSnapshotBoundaryAsync` asks the backend to install a durable `CommittedCheckpoint` at the snapshot index. The operation also applies the Raft suffix rule:
+After the application import hook succeeds, `RaftWriteAhead.InstallSnapshotBoundaryAsync` asks the backend to install a durable `CommittedCheckpoint` at the snapshot index. The operation also applies the Raft suffix rule.
 
 | Case | WAL action |
 | --- | --- |
@@ -253,6 +253,6 @@ Once the boundary is durable, the partition seeds its in-memory commit and propo
 
 ## WAL Completion Fencing
 
-WAL completions are not trusted blindly. Completion messages are checked against pending operations and log ranges. Unknown, stale, superseded, or malformed completions are discarded.
+WAL completions are not trusted blindly. Completion messages are checked against pending operations and log ranges. A completion is discarded if it is unknown or stale. A superseded or malformed completion is discarded too.
 
-This protects the partition from acting on a storage completion that belongs to an older term, an already-processed operation, or an invalid log range.
+This means that the partition doesn't act on a storage completion from an older term or an already-processed operation. It also doesn't act on a completion for an invalid log range.

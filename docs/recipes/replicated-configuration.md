@@ -2,33 +2,25 @@
 
 Use Kommander to replicate operational configuration changes across the nodes of a service.
 
-In this recipe, each configuration change is a command that Kommander replicates. Every replica that hosts the configuration partition applies the same commands in the same order, so all replicas reach the same configuration.
+In this recipe, each configuration change is a command that Kommander replicates. The replicas of the configuration partition apply the same commands in the same order. This means that they reach the same configuration.
 
-Replicas apply a command at slightly different times, so two replicas can briefly differ. When a read must see every committed change, gate it on `ConfirmLeadershipAsync` on the leader or on `ConfirmLocalApplicationAsync` on a follower.
+However, replicas apply a command at slightly different times, and two replicas can briefly differ. When a read must include the latest committed change, gate it on `ConfirmLeadershipAsync` on the leader or on `ConfirmLocalApplicationAsync` on a follower.
 
-By default, every voter hosts every user partition. With `ReplicationFactor` set, only the partition's replicas receive the commands. A node outside that set must read the configuration from a replica, which `GetPartitionReplicas` lists.
+By default, all voters host all user partitions. With `ReplicationFactor` set, only the partition's replicas receive the commands. A node outside that set must read the configuration from a replica, which `GetPartitionReplicas` lists.
 
 ## Problem
 
-Service replicas often need a consistent view of runtime settings:
-
-- feature flags
-- routing weights
-- throttling limits
-- cluster-local service metadata
-- maintenance-mode switches.
-
-If every node updates independently, requests can see inconsistent behavior.
+Service replicas often need a consistent view of runtime settings, for example feature flags or throttling limits. If nodes update their settings independently, requests can see inconsistent behavior.
 
 ## When This Is a Good Fit
 
-Use this pattern for small, important settings that affect how a service behaves while it is running. Good examples include feature flags, rollout percentages, routing weights, and maintenance switches.
+Use this pattern for small, important settings that affect how a service behaves while it is running. Good examples are rollout percentages and maintenance switches.
 
-Avoid storing large files, secrets, or high-churn metrics directly in the log. For large data, store the data somewhere else and replicate a reference, checksum, and version through Kommander.
+Avoid storing large files or secrets directly in the log. High-churn metrics are also a poor fit. For large data, store the data somewhere else. Then replicate a reference to it through Kommander, with a checksum and a version.
 
 ## Kommander Pattern
 
-Represent each configuration change as an append-only command. The leader commits the command, and every replica applies it in the same order.
+Represent each configuration change as an append-only command. The leader commits the command, and the replicas apply it in the same order.
 
 ```mermaid
 flowchart LR
@@ -42,7 +34,7 @@ flowchart LR
     A3 --> S3[("configurationStore")]
 ```
 
-The command should describe the change, not just the final in-memory object. This makes startup recovery simpler because a node can replay the committed changes that follow the last checkpoint on top of its stored configuration.
+The command should describe the change. This makes startup recovery simpler because a node can replay the committed changes that follow the last checkpoint on top of its stored configuration.
 
 ```csharp
 record SetConfigValue(string Key, string Value, long Version);
@@ -69,7 +61,7 @@ if (!result.Success)
 
 The state machine stores the latest value after the command is committed.
 
-This local store can be an in-memory dictionary, a database table, or another projection owned by your application. Kommander only delivers the ordered command.
+This local store can be a database table or another projection that your application owns. Kommander only delivers the ordered command.
 
 ```csharp
 raft.OnReplicationReceived += (partitionId, log) =>
@@ -88,10 +80,10 @@ raft.OnReplicationReceived += (partitionId, log) =>
 
 ## What Your Application Owns
 
-Your service owns validation, authorization, schema choices, and how configuration is exposed to callers. For example, Kommander can replicate `routing.us-east.weight = 75`, but your application decides whether that value is valid and how it affects request routing.
+Your service owns the validation and the authorization of changes. It also decides the schema and how callers read the configuration. For example, Kommander can replicate `routing.us-east.weight = 75`, but your application decides whether that value is valid and how it affects request routing.
 
 ## Notes
 
 - Include versions in your payload if clients need optimistic checks.
 - Keep command payloads small. Large binary configuration should live in object storage, with Kommander replicating the reference and version.
-- An in-memory configuration cache can rebuild from `OnLogRestored` only while the partition has no committed checkpoint. After the first checkpoint, keep the configuration in durable storage.
+- An in-memory configuration cache can rebuild from `OnLogRestored` only until the partition commits its first checkpoint. After the first checkpoint, keep the configuration in durable storage.

@@ -2,9 +2,9 @@
 
 Kommander uses independent Raft partitions. Partition `0` is reserved for replicated system configuration. Application workload data belongs on user partitions with ids greater than `0`; the first user partition is `1`.
 
-Partitions let one cluster manage many independent decision streams. Different partitions can have different leaders, so the work spreads across nodes, and each partition keeps strict ordering.
+Partitions let one cluster manage many independent decision streams. Different partitions can have different leaders. This means that the work spreads across nodes, and the order in each partition is strict.
 
-For example, with the default full replication on three nodes, each node hosts a replica of every partition, and each partition can have its leader (highlighted) on a different node:
+For example, with the default full replication on three nodes, each node hosts a replica of all partitions. In the diagram, each partition has its leader (highlighted) on a different node.
 
 ```mermaid
 flowchart LR
@@ -24,7 +24,7 @@ flowchart LR
 
 ## Routing Keys
 
-Use partition helpers to map application keys to user partitions:
+Use partition helpers to map application keys to user partitions.
 
 ```csharp
 int partition = raft.GetPartitionKey("tenant-42/order-1001");
@@ -42,15 +42,15 @@ flowchart LR
     MAP --> P["Partition whose hash range contains the value"]
 ```
 
-Use stable keys. If the same tenant, workflow, or resource is routed with different key formats over time, related decisions may land in different partitions.
+Use stable keys. If the same tenant is routed with different key formats over time, related decisions may land in different partitions.
 
-Use partition `1` or higher for application data. On partition `0`, `ReplicateLogs` rejects only the reserved `_RaftSystem` log type, with a `RaftException`; other log types are accepted and delivered to your callbacks. See [System Partition](./overview.md#system-partition) for what belongs there.
+Use partition `1` or higher for application data. On partition `0`, `ReplicateLogs` throws a `RaftException` for the reserved `_RaftSystem` log type. Other log types are allowed and delivered to your callbacks. See [System Partition](./overview.md#system-partition) for what belongs there.
 
 ## Dynamic Partitions
 
-Initial user partitions are replicated through the reserved system partition and then started according to the committed partition map. With the default `ReplicationFactor = 0`, every user partition is hosted by every roster voter. When replica placement is enabled, each user partition records the voter replicas that host it.
+Initial user partitions are replicated through the reserved system partition and then started according to the committed partition map. With the default `ReplicationFactor = 0`, all roster voters host all user partitions. When replica placement is enabled, each user partition records the voter replicas that host it.
 
-To split a partition, call `SplitPartitionAsync` on the leader of the source partition:
+To split a partition, call `SplitPartitionAsync` on the leader of the source partition.
 
 ```csharp
 RaftPartitionLifecycleResult split = await raft.SplitPartitionAsync(
@@ -59,16 +59,16 @@ RaftPartitionLifecycleResult split = await raft.SplitPartitionAsync(
 );
 ```
 
-The node must be initialized, the source partition must be `1` or higher, and the local node must lead the source partition. Otherwise, the call throws a `RaftException`. Other failures, such as a partition that is already splitting or `PartitionLimitReached`, return a result with `Success = false`, so check `split.Status`.
+The node must be initialized, the source partition must be `1` or higher, and the local node must lead the source partition. Otherwise, the call throws a `RaftException`. Other failures return a result with `Success = false`, for example a partition that is already splitting or `PartitionLimitReached`. Check `split.Status` for the reason.
 
-Kommander exposes create, remove, split, and merge APIs through `IRaft`, along with generation fencing, which rejects a write that carries an old partition generation, and partition-map snapshots. See [Elastic Partitions](../guides/elastic-partitions.md) for the user-facing lifecycle behavior.
+`IRaft` has APIs to create, remove, split, and merge partitions. Generation fencing makes a write with an old partition generation fail. Partition-map snapshots are also available. See [Elastic Partitions](../guides/elastic-partitions.md) for the user-facing lifecycle behavior.
 
 ## Replica Placement
 
 Replica placement lets a user partition live on a subset of voters.
 
-Set `ReplicationFactor` to a positive value to target that many voter replicas per user partition. A range with a replication factor of 3 commits through a majority of its three voter replicas, regardless of how many voters exist in the whole cluster.
+Set `ReplicationFactor` to a positive value to target that many voter replicas per user partition. A range with a replication factor of 3 commits through a majority of its three voter replicas, regardless of the number of voters in the cluster.
 
 Partition `0` remains fully replicated because it stores the authoritative system state, including the partition map and replica assignments.
 
-See [Replica Placement](../guides/replica-placement.md) for routing, rebalancing, and configuration details.
+For more information, see [Replica Placement](../guides/replica-placement.md).

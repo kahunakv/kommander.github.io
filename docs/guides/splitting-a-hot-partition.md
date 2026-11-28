@@ -2,28 +2,34 @@
 
 Split a partition when one user partition does much more work than the other partitions in the cluster.
 
-Typical signals are:
+A split usually follows one of these signals.
 
 - One tenant or key range dominates the request volume.
-- The queue depth of one partition stays high.
+- The queue depth of one partition is high for a long time.
 - The leader of one partition is much hotter than the other leaders.
 - The latency of one key range grows while the other partitions stay healthy.
 
-A split spreads the work of one hot range over two partitions. Each partition is its own Raft group with its own leader, so the two halves can be led by different nodes.
+A split spreads the work of one hot range over two partitions. Each partition is a separate Raft group with a separate leader. This means that different nodes can lead the two halves.
 
-Kommander never splits a partition by itself. You decide when to split, and you call `SplitPartitionAsync` on a node that leads both the source partition and partition `0`. If your application keeps state for each partition, plan how that state moves. A registered `IRaftStateMachineTransfer` imports it on one node only, and the split can succeed even when that transfer fails. See [State Transfer Is Important](#state-transfer-is-important).
+Kommander doesn't split a partition automatically. You decide when to split, and you call `SplitPartitionAsync` on a node that leads both the source partition and partition `0`. If your application has state for each partition, plan how that state moves. A registered `IRaftStateMachineTransfer` imports it on one node only, and the split can succeed even when that transfer fails. See [State Transfer Is Important](#state-transfer-is-important).
 
 This guide gives the operational flow of a split. For the full API, see [Elastic Partitions](./elastic-partitions.md).
 
-Kommander gives `GetPartitionLogOpsPerSecond`, `GetPartitionWalQueueDepth`, and `GetPartitionCommitWaitMs`. They help you separate a busy partition from a saturated partition. Read [Partition Load Signals](./partition-load-signals.md) before you build an automatic split trigger.
+Kommander gives three load signals. They help you separate a busy partition from a saturated partition.
+
+- `GetPartitionLogOpsPerSecond`
+- `GetPartitionWalQueueDepth`
+- `GetPartitionCommitWaitMs`
+
+Read [Partition Load Signals](./partition-load-signals.md) before you build an automatic split trigger.
 
 ## What A Split Does
 
 For a `HashRange` partition, a split creates a second partition. It then divides the original hash range in two parts.
 
-In simple terms:
+In simple terms, a split has three effects.
 
-- The source partition keeps one part of the keyspace.
+- The source partition owns one part of the keyspace.
 - The target partition receives the other part.
 - New writes must use the updated partition map.
 
@@ -44,11 +50,11 @@ flowchart LR
 
 Kommander can assign the id of the target partition. Pass `0` for that behavior.
 
-Partition `0` stays reserved for the system metadata. It can never be the target of a user split.
+Partition `0` is reserved for the system metadata. It can't be the target of a user split.
 
 ## Before You Split
 
-Check these conditions first:
+Check these conditions first.
 
 - The source partition is a user partition. Its id is more than `0`.
 - The local node leads the source partition and partition `0`, the system partition. The map change replicates through partition `0`. A node that leads only the source gets `Status = NodeIsNotLeader`. [Merging Idle Partitions](./merging-idle-partitions.md#leadership-requirement) shows how to move a leadership.
@@ -72,29 +78,29 @@ RaftPartitionLifecycleResult result = await raft.SplitPartitionAsync(
 );
 ```
 
-The parameters mean this:
+The example sets four parameters.
 
 - `sourcePartitionId: 2` splits partition `2`.
 - `targetPartitionId: 0` asks Kommander to assign a new user partition id.
 - `HashBoundary = null` uses the midpoint of the current hash range.
-- `TargetRoutingMode = HashRange` keeps the new partition in the normal hash-based routing.
+- `TargetRoutingMode = HashRange` puts the new partition in the normal hash-based routing.
 
 ## After The Split Completes
 
-Do these steps after a successful split:
+After a successful split, callers have four tasks.
 
 1. Refresh your partition map.
 2. Update each routing cache.
 3. Expect a `PartitionMoved` status for a caller with stale generation information.
 4. Route those requests again with the latest map.
 
-Example:
+`GetPartitionMap` returns the current map.
 
 ```csharp
 IReadOnlyList<RaftPartitionRange> map = raft.GetPartitionMap();
 ```
 
-Pass `expectedGeneration` on your writes. A stale caller then fails safely. It does not write to an old partition layout without a warning.
+Pass `expectedGeneration` on your writes. A stale caller then gets `PartitionMoved`, and its write doesn't go to an old partition layout.
 
 ```mermaid
 sequenceDiagram
@@ -112,18 +118,18 @@ sequenceDiagram
 
 Your state machine can keep local domain state for each partition. A split is then more than a routing event. Some data can need a move from the state of the old partition to the state of the new partition.
 
-That is the reason for this method:
+That is the reason for this method.
 
 ```csharp
 raft.RegisterStateMachineTransfer(new MyStateMachineTransfer());
 ```
 
-Without a state transfer, a split changes the routing. The new partition can then have no application state.
+If you don't register a state transfer, a split changes only the routing, and the new partition can start with an empty application state.
 
-A registered transfer does not guarantee the move either. `result.Success` means that the map change committed. It does not prove that state moved:
+A registered transfer does not guarantee the move either. `result.Success` means that the map change committed. It does not prove that state moved.
 
-- `ImportRange` runs once, on the node that coordinates the split. Your application must get the data to the other replicas of the target.
-- If the export or the import fails, the split still succeeds. `result.StateTransfer` reports the outcome.
+- `ImportRange` is called once, on the node that coordinates the split. Your application must get the data to the other replicas of the target.
+- The split succeeds even if the export or the import fails. `result.StateTransfer` contains the outcome.
 
 See [State Transfer During A Split](./elastic-partitions.md#state-transfer-during-a-split) for the details.
 
@@ -149,20 +155,20 @@ sequenceDiagram
 
 ## A Simple Operating Pattern
 
-Use this sequence for a first implementation:
+Use this sequence for a first implementation.
 
 1. Detect a constant high rate in the replicated log and WAL saturation. The WAL is the write-ahead log.
 2. Split the partition on a node that leads the source and partition `0`.
 3. Refresh the partition map on all the application nodes.
 4. Retry each `PartitionMoved` write with the new map.
 5. Make sure that different nodes lead the two partitions, if your goal is less fsync pressure. An fsync is a durable flush to disk.
-6. Make sure that the rate, the queue depth, and the latency improve after the routing becomes stable.
+6. Make sure that the load signals improve after the routing becomes stable, for example the queue depth and the latency.
 
 The WAL group commit can combine writes from several partitions on one node. Therefore, a split in place does not always add fsync capacity. The new partition needs a leader on another node when the disk saturation is the problem.
 
 ## Good Fit
 
-A split is a good fit in these conditions:
+A split is a good fit in these conditions.
 
 - The traffic is skewed toward one partition.
 - You can divide the keys cleanly.
